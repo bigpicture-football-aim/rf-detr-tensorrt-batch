@@ -128,10 +128,9 @@ def compute_window_block_indexes(
 
     When `window_block_indexes` is provided explicitly, it is returned unchanged — this is the
     override path for callers that want to pin an exact routing (e.g. to match a published
-    architecture spec) without disturbing the derived default used by existing configs/checkpoints.
-    This override is only wired through `ModelDefaults` (`rfdetr/models/_defaults.py`) or direct
-    `Backbone`/`DinoV2` construction — not the public pydantic `RFDETR*Config` classes, which set
-    `ConfigDict(extra="forbid")` and raise on unknown fields.
+    architecture spec or fewer global-attention blocks) without disturbing the derived default used
+    by existing configs/checkpoints. It may be supplied via `ModelConfig.window_block_indexes`,
+    `ModelDefaults`, or direct `Backbone`/`DinoV2` construction.
 
     When omitted, the windowed set is derived as the complement of `out_feature_indexes` (treated
     as raw block indices) within `range(0, out_feature_indexes[-1] + 1)`. This mirrors the

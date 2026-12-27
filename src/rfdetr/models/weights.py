@@ -215,6 +215,8 @@ def _filter_intentional_keys(keys: list[str]) -> list[str]:
         *_QUERY_PARAM_SUFFIXES,
         "enc_out_class_embed.",
         "enc_out_bbox_embed.",
+        # Optional zero-initialized stride-8 residual branch; absent from stock pretrained weights.
+        "s8_phase_pack.",
         # The preview keypoint checkpoint still stores the old standalone
         # MLP projection head, but the current GroupPose inference path no
         # longer consumes it.

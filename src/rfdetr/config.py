@@ -445,6 +445,8 @@ class ModelConfig(BaseConfig):
 
     encoder: EncoderName
     out_feature_indexes: list[int]
+    window_block_indexes: list[int] | None = None
+    s8_phase_pack: bool = False
     dec_layers: int
     two_stage: bool = True
     two_stage_class_ranking_bias: list[float] | None = None
@@ -639,6 +641,38 @@ class ModelConfig(BaseConfig):
         if height == width:
             # The pair has already been validated. Assigning through Pydantic here would rerun model validators.
             object.__setattr__(self, "resolution", height)
+        return self
+
+    @field_validator("window_block_indexes", mode="before")
+    @classmethod
+    def _validate_window_block_indexes(cls, value: Any) -> list[int] | None:
+        """Validate explicit windowed-attention block indexes (unique non-negative ints, no bools)."""
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(f"window_block_indexes must be a list of integers, got {type(value).__name__}.")
+        parsed: list[int] = []
+        for entry in value:
+            if _is_bool(entry) or not isinstance(entry, int):
+                raise ValueError(f"window_block_indexes entries must be integers, got {entry!r}.")
+            if entry < 0:
+                raise ValueError(f"window_block_indexes entries must be non-negative, got {entry}.")
+            parsed.append(int(entry))
+        if len(set(parsed)) != len(parsed):
+            raise ValueError(f"window_block_indexes entries must be unique, got {parsed}.")
+        return parsed
+
+    @model_validator(mode="after")
+    def _validate_s8_phase_pack(self) -> "ModelConfig":
+        """Ensure s8_phase_pack targets a stride-16 P4 grid."""
+        if not self.s8_phase_pack:
+            return self
+        if self.patch_size != 16:
+            raise ValueError(
+                f"s8_phase_pack requires patch_size=16 (stride-16 P4 grid), got patch_size={self.patch_size}."
+            )
+        if "P4" not in self.projector_scale:
+            raise ValueError(f"s8_phase_pack requires 'P4' in projector_scale, got {self.projector_scale!r}.")
         return self
 
     @model_validator(mode="after")

@@ -24,7 +24,7 @@ from torch import Tensor, nn
 
 from rfdetr.models.backbone.base import BackboneBase
 from rfdetr.models.backbone.dinov2 import DinoV2
-from rfdetr.models.backbone.projector import MultiScaleProjector
+from rfdetr.models.backbone.projector import MultiScaleProjector, PhasePackedS8Branch
 from rfdetr.utilities.logger import get_logger
 from rfdetr.utilities.tensors import NestedTensor
 
@@ -57,6 +57,8 @@ class Backbone(BackboneBase):
         num_windows: int = 4,
         positional_encoding_size: int | tuple[int, int] = 0,
         dual_projector: bool = False,
+        s8_phase_pack: bool = False,
+        in_channels: int = 3,
     ) -> None:
         super().__init__()
         self.encoder = self._build_encoder(
@@ -105,6 +107,21 @@ class Backbone(BackboneBase):
             if dual_projector
             else None
         )
+        if s8_phase_pack:
+            if patch_size != 16:
+                raise ValueError(
+                    f"s8_phase_pack requires patch_size=16 (stride-16 P4 grid), got patch_size={patch_size}."
+                )
+            if "P4" not in self.projector_scale:
+                raise ValueError(f"s8_phase_pack requires 'P4' in projector_scale, got {self.projector_scale!r}.")
+            self._s8_target_level: int | None = self.projector_scale.index("P4")
+            self.s8_phase_pack: PhasePackedS8Branch | None = PhasePackedS8Branch(
+                in_channels=in_channels,
+                out_channels=out_channels,
+            )
+        else:
+            self._s8_target_level = None
+            self.s8_phase_pack = None
 
         self._export = False
 
@@ -241,6 +258,12 @@ class Backbone(BackboneBase):
         # (H, W, B, C)
         raw_feats = self.encoder(tensor_list.tensors)
         feats = self.projector(raw_feats)
+        if self.s8_phase_pack is not None and self._s8_target_level is not None:
+            s8_residual = self.s8_phase_pack(tensor_list.tensors)
+            feats = [
+                feat + s8_residual if level_idx == self._s8_target_level else feat
+                for level_idx, feat in enumerate(feats)
+            ]
         # x: [(B, C, H, W)]
         no_padding = tensor_list.no_padding
         out = []
@@ -259,6 +282,12 @@ class Backbone(BackboneBase):
     def forward_export(self, tensors: Tensor) -> tuple[list[Tensor], list[Tensor], list[Tensor] | None]:
         raw_feats = self.encoder(tensors)
         feats = self.projector(raw_feats)
+        if self.s8_phase_pack is not None and self._s8_target_level is not None:
+            s8_residual = self.s8_phase_pack(tensors)
+            feats = [
+                feat + s8_residual if level_idx == self._s8_target_level else feat
+                for level_idx, feat in enumerate(feats)
+            ]
         out_feats = []
         out_masks = []
         for feat in feats:

@@ -322,3 +322,42 @@ class MultiScaleProjector(nn.Module):
         if self.use_extra_pool:
             results.append(F.max_pool2d(results[-1], kernel_size=1, stride=2, padding=0))
         return results
+
+
+class PhasePackedS8Branch(nn.Module):
+    """Lightweight RGB stride-8 CNN stem with a phase-preserving 2x2 stride-2 pack onto the P4 grid.
+
+    Extracts high-frequency sub-patch cues at stride 8 (for tiny 4-16 px objects) and packs each 2x2 spatial cell
+    into the stride-16 P4 feature map via a zero-initialized 1x1 projection. Because the final projection starts at
+    zero, attaching this branch to a pretrained checkpoint is an exact identity at step 0 and wakes up during
+    fine-tuning.
+    """
+
+    def __init__(self, in_channels: int = 3, out_channels: int = 256) -> None:
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_channels, 16, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(16),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(16, 24, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(24),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(24, 48, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.BatchNorm2d(48),
+            nn.SiLU(inplace=True),
+        )
+        self.pack = nn.Sequential(
+            nn.Conv2d(48, 128, kernel_size=2, stride=2, padding=0, bias=False),
+            nn.BatchNorm2d(128),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(128, out_channels, kernel_size=1, stride=1, padding=0, bias=True),
+        )
+        final_projection = cast(nn.Conv2d, self.pack[-1])
+        nn.init.zeros_(final_projection.weight)
+        if final_projection.bias is not None:
+            nn.init.zeros_(final_projection.bias)
+
+    def forward(self, images: Tensor) -> Tensor:
+        """Compute the stride-16 residual feature map from an input image batch ``(B, C, H, W)``."""
+        stride8_features = self.stem(images)
+        return cast(Tensor, self.pack(stride8_features))

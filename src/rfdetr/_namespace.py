@@ -45,6 +45,7 @@ _MC_NAMESPACE_FIELDS = {
     "pretrain_weights",
     "projector_scale",
     "resolution",
+    "s8_phase_pack",
     "sa_nheads",
     "segmentation_head",
     "depth_head",
@@ -145,6 +146,10 @@ def _namespace_from_configs(
             # ModelConfig: sole source of architecture params
             # (group_detr, ia_bce_loss, segmentation_head, num_select).
             **mc.model_dump(include=set(_MC_NAMESPACE_FIELDS)),
+            # Preserve ModelDefaults.window_block_indexes when ModelConfig leaves it unset (None).
+            "window_block_indexes": (
+                mc.window_block_indexes if mc.window_block_indexes is not None else d.window_block_indexes
+            ),
             # Segmentation extras (SegmentationTrainConfig only — absent from base TrainConfig).
             "mask_ce_loss_coef": getattr(tc, "mask_ce_loss_coef", 5.0),
             "mask_dice_loss_coef": getattr(tc, "mask_dice_loss_coef", 5.0),
