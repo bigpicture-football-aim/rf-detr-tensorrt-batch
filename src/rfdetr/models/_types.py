@@ -38,6 +38,7 @@ class BuilderArgs(Protocol):
     freeze_encoder: bool
     backbone_lora: bool
     two_stage: bool
+    two_stage_class_ranking_bias: list[float] | None
     use_grouppose_keypoints: bool
     keypoint_cross_attn: bool
     inter_instance_kp_attn: bool

@@ -31,6 +31,7 @@ from rfdetr.models._transformer_ops import (
     _batched_group_linear,
     _CastThenExpand,
     _eager_cuda,
+    _gen_encoder_output_proposals_with_mask,
     _LinearReLU,
     _module_call_is_plain,
     _safe_multinormalize,
@@ -83,6 +84,7 @@ class Transformer(nn.Module):
         inter_instance_kp_attn: bool = False,
         num_registers: int = 0,
         dual_projector_kp_only: bool = False,
+        two_stage_class_ranking_bias: Sequence[float] | None = None,
     ) -> None:
         super().__init__()
         self.encoder = None
@@ -168,6 +170,15 @@ class Transformer(nn.Module):
         self.select_top_rows: Callable[[Tensor, int], Callable[[Tensor], Tensor]] = select_top_rows
         self.num_feature_levels = num_feature_levels
         self.bbox_reparam = bbox_reparam
+        self._two_stage_class_ranking_bias: Tensor | None
+        if two_stage_class_ranking_bias is not None:
+            self.register_buffer(
+                "_two_stage_class_ranking_bias",
+                torch.tensor(list(two_stage_class_ranking_bias), dtype=torch.float32),
+                persistent=False,
+            )
+        else:
+            self.register_buffer("_two_stage_class_ranking_bias", None, persistent=False)
 
         self._export = False
         self._cuda_graph_spatial_shapes: dict[tuple[torch.device, tuple[tuple[int, int], ...]], Tensor] | None = None
@@ -294,8 +305,54 @@ class Transformer(nn.Module):
                 return False
         return True
 
+    def _two_stage_ranking_scores(
+        self,
+        class_logits: Tensor,
+        proposal_valid_mask: Tensor | None,
+    ) -> Tensor:
+        """Compute per-token scalar ranking scores for two-stage TopK query selection.
+
+        Applies any optional additive per-class ranking bias (steering query priority without mutating the output
+        classification logits) and assigns ``-inf`` to padded or invalid encoder proposals so they cannot displace
+        valid tokens in TopK selection.
+
+        Args:
+            class_logits: Encoder proposal logits of shape ``(..., tokens, num_classes)``.
+            proposal_valid_mask: Optional boolean validity mask of shape ``(bs, tokens)`` where ``True`` marks valid
+                unpadded encoder tokens.
+
+        Returns:
+            Scalar ranking scores of shape ``(..., tokens)``.
+
+        Raises:
+            ValueError: If ``two_stage_class_ranking_bias`` has more entries than ``class_logits.shape[-1]``.
+        """
+        ranking_logits = class_logits
+        bias = self._two_stage_class_ranking_bias
+        if bias is not None:
+            num_logit_classes = class_logits.shape[-1]
+            if bias.numel() > num_logit_classes:
+                raise ValueError(
+                    f"two_stage_class_ranking_bias length ({bias.numel()}) exceeds logit classes ({num_logit_classes})."
+                )
+            bias_vec = bias.to(device=class_logits.device, dtype=class_logits.dtype)
+            if bias_vec.numel() < num_logit_classes:
+                bias_vec = F.pad(bias_vec, (0, num_logit_classes - bias_vec.numel()))
+            ranking_logits = ranking_logits + bias_vec
+        ranking_scores = ranking_logits.max(-1)[0]
+        if proposal_valid_mask is not None:
+            valid = proposal_valid_mask
+            while valid.ndim < ranking_scores.ndim:
+                valid = valid.unsqueeze(0)
+            ranking_scores = ranking_scores.masked_fill(~valid, float("-inf"))
+        return ranking_scores
+
     def _two_stage_group_selection(
-        self, output_memory: Tensor, output_proposals: Tensor, group_detr: int
+        self,
+        output_memory: Tensor,
+        output_proposals: Tensor,
+        group_detr: int,
+        proposal_valid_mask: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Run every ``group_detr`` group's two-stage top-k proposal selection in one batched pass.
 
@@ -360,7 +417,8 @@ class Transformer(nn.Module):
         class_weight, class_bias = _stack_linear_params(class_embeds)
         class_logits_all = _batched_group_linear(output_memory_all, class_weight, class_bias)
         # (group, bs, S) -> (group, bs, nq); torch.topk batches over every leading dim natively.
-        topk_proposals_all = torch.topk(class_logits_all.max(-1)[0], topk, dim=-1)[1]
+        ranking_scores_all = self._two_stage_ranking_scores(class_logits_all, proposal_valid_mask)
+        topk_proposals_all = torch.topk(ranking_scores_all, topk, dim=-1)[1]
 
         # enc_out_class_embed is a plain per-position Linear, so gathering its already-computed
         # output at the same indices used below is exactly what re-running it on the gathered
@@ -544,7 +602,7 @@ class Transformer(nn.Module):
         if self.two_stage:
             assert self.enc_out_class_embed is not None
             assert self.enc_out_bbox_embed is not None
-            output_memory, output_proposals = gen_encoder_output_proposals(
+            output_memory, output_proposals, proposal_valid_mask = _gen_encoder_output_proposals_with_mask(
                 memory, mask_flatten, spatial_shapes_hw, unsigmoid=not self.bbox_reparam
             )
             # group detr for first stage
@@ -554,7 +612,7 @@ class Transformer(nn.Module):
                 # call per operation. The eligibility guard keeps custom or heterogeneous modules on
                 # the loop below. Eval/export use group_detr=1, so tracing never sees the batched path.
                 refpoint_embed_ts, memory_ts, boxes_ts, cls_ts = self._two_stage_group_selection(
-                    output_memory, output_proposals, group_detr
+                    output_memory, output_proposals, group_detr, proposal_valid_mask=proposal_valid_mask
                 )
             else:
                 refpoint_embed_ts_parts, memory_ts_parts, boxes_ts_parts = [], [], []
@@ -564,7 +622,10 @@ class Transformer(nn.Module):
 
                     enc_outputs_class_unselected_gidx = self.enc_out_class_embed[g_idx](output_memory_gidx)
                     topk = min(self.num_queries, enc_outputs_class_unselected_gidx.shape[-2])
-                    select_rows = self.select_top_rows(enc_outputs_class_unselected_gidx.max(-1)[0], topk)
+                    ranking_scores_gidx = self._two_stage_ranking_scores(
+                        enc_outputs_class_unselected_gidx, proposal_valid_mask
+                    )
+                    select_rows = self.select_top_rows(ranking_scores_gidx, topk)
 
                     # get memory tgt. LayerNorm acts per token, so gathering the pre-norm rows and normalizing
                     # only the selected ones is mathematically the same as gathering the normalized rows. It
@@ -1530,6 +1591,7 @@ def build_transformer(args: BuilderArgs) -> Transformer:
         inter_instance_kp_attn=getattr(args, "inter_instance_kp_attn", False),
         num_registers=getattr(args, "num_decoder_registers", 0),
         dual_projector_kp_only=getattr(args, "dual_projector_kp_only", False),
+        two_stage_class_ranking_bias=getattr(args, "two_stage_class_ranking_bias", None),
     )
 
 

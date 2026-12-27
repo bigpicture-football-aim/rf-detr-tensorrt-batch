@@ -387,20 +387,30 @@ def select_top_rows(scores: Tensor, k: int) -> Callable[[Tensor], Tensor]:
     return lambda rows: torch.gather(rows, 1, indices.unsqueeze(-1).expand(-1, -1, rows.shape[-1]))
 
 
-def gen_encoder_output_proposals(
+#: Numeric boundary margin for encoder proposal validity in normalized ``[0, 1]`` coordinates.
+#: Replaces the historical ``0.01`` cutoff, which erroneously zeroed out the entire outer border ring on
+#: feature maps with >= 51 cells along either axis (such as 896x896 at stride 16 -> 56x56 or 736x1280 -> 46x80).
+_PROPOSAL_VALID_EPS: float = 1e-4
+
+
+def _gen_encoder_output_proposals_with_mask(
     memory: Tensor,
     memory_padding_mask: Tensor | None = None,
     spatial_shapes: Sequence[tuple[int, int]] | Tensor | None = None,
     unsigmoid: bool = True,
-) -> tuple[Tensor, Tensor]:
-    r"""
-    Input:
-        - memory: bs, \sum{hw}, d_model
-        - memory_padding_mask: bs, \sum{hw}
-        - spatial_shapes: nlevel, 2
-    Output:
-        - output_memory: bs, \sum{hw}, d_model
-        - output_proposals: bs, \sum{hw}, 4
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Build two-stage encoder anchor proposals and the per-token validity mask.
+
+    Args:
+        memory: Flattened encoder features of shape ``(bs, sum_hw, d_model)``.
+        memory_padding_mask: Optional boolean padding mask of shape ``(bs, sum_hw)`` where ``True`` marks padding.
+        spatial_shapes: Per-level ``(height, width)`` sizes.
+        unsigmoid: When ``True``, return inverse-sigmoid proposals (and ``inf`` on invalid tokens); otherwise return
+            normalized ``[0, 1]`` proposals (and ``0`` on invalid tokens).
+
+    Returns:
+        Tuple of ``(output_memory, output_proposals, valid_mask)`` where ``valid_mask`` has shape ``(bs, sum_hw)``
+        and is ``True`` only for unpadded tokens whose anchor lies strictly inside ``(eps, 1 - eps)``.
     """
     proposals = []
     _cur = 0
@@ -437,24 +447,48 @@ def gen_encoder_output_proposals(
         _cur += height * width
 
     output_proposals = proposals[0] if len(proposals) == 1 else torch.cat(proposals, 1)
-    output_proposals_valid = ((output_proposals > 0.01) & (output_proposals < 0.99)).all(-1, keepdim=True)
+    output_proposals_valid = (
+        (output_proposals > _PROPOSAL_VALID_EPS) & (output_proposals < 1.0 - _PROPOSAL_VALID_EPS)
+    ).all(-1, keepdim=True)
+    valid_mask = output_proposals_valid.squeeze(-1)
+    if memory_padding_mask is not None:
+        valid_mask = valid_mask & ~memory_padding_mask
 
     if unsigmoid:
-        output_proposals = torch.log(output_proposals / (1 - output_proposals))
-        if memory_padding_mask is not None:
-            output_proposals = output_proposals.masked_fill(memory_padding_mask.unsqueeze(-1), float("inf"))
-        output_proposals = output_proposals.masked_fill(~output_proposals_valid, float("inf"))
+        # Clamp before log so invalid/padded entries never evaluate log(negative) or log(0) before masking.
+        safe_proposals = output_proposals.clamp(_PROPOSAL_VALID_EPS, 1.0 - _PROPOSAL_VALID_EPS)
+        output_proposals = torch.log(safe_proposals / (1.0 - safe_proposals))
+        output_proposals = output_proposals.masked_fill(~valid_mask.unsqueeze(-1), float("inf"))
     else:
-        if memory_padding_mask is not None:
-            output_proposals = output_proposals.masked_fill(memory_padding_mask.unsqueeze(-1), float(0))
-        output_proposals = output_proposals.masked_fill(~output_proposals_valid, float(0))
+        output_proposals = output_proposals.masked_fill(~valid_mask.unsqueeze(-1), float(0))
 
-    output_memory = memory
-    if memory_padding_mask is not None:
-        output_memory = output_memory.masked_fill(memory_padding_mask.unsqueeze(-1), float(0))
-    output_memory = output_memory.masked_fill(~output_proposals_valid, float(0))
+    output_memory = memory.masked_fill(~valid_mask.unsqueeze(-1), float(0))
 
-    return output_memory.to(memory.dtype), output_proposals.to(memory.dtype)
+    return output_memory.to(memory.dtype), output_proposals.to(memory.dtype), valid_mask
+
+
+def gen_encoder_output_proposals(
+    memory: Tensor,
+    memory_padding_mask: Tensor | None = None,
+    spatial_shapes: Sequence[tuple[int, int]] | Tensor | None = None,
+    unsigmoid: bool = True,
+) -> tuple[Tensor, Tensor]:
+    r"""
+    Input:
+        - memory: bs, \sum{hw}, d_model
+        - memory_padding_mask: bs, \sum{hw}
+        - spatial_shapes: nlevel, 2
+    Output:
+        - output_memory: bs, \sum{hw}, d_model
+        - output_proposals: bs, \sum{hw}, 4
+    """
+    output_memory, output_proposals, _ = _gen_encoder_output_proposals_with_mask(
+        memory,
+        memory_padding_mask=memory_padding_mask,
+        spatial_shapes=spatial_shapes,
+        unsigmoid=unsigmoid,
+    )
+    return output_memory, output_proposals
 
 
 def _stack_linear_params(modules: Sequence[nn.Linear]) -> tuple[Tensor, Tensor]:

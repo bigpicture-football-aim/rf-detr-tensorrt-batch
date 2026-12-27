@@ -447,6 +447,7 @@ class ModelConfig(BaseConfig):
     out_feature_indexes: list[int]
     dec_layers: int
     two_stage: bool = True
+    two_stage_class_ranking_bias: list[float] | None = None
     projector_scale: list[Literal["P3", "P4", "P5"]]
     hidden_dim: int
     patch_size: int
