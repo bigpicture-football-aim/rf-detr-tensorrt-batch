@@ -18,13 +18,13 @@ from rfdetr.models._defaults import MODEL_DEFAULTS, ModelDefaults
 # Fields forwarded from ModelConfig into the namespace.
 # Excludes cls_loss_coef (set explicitly below from TrainConfig, its sole owner).
 _MC_NAMESPACE_FIELDS = {
-    "amp",
     "backbone_lora",
     "bbox_reparam",
     "ca_nheads",
     "dec_layers",
     "dec_n_points",
     "device",
+    "dim_feedforward",
     "encoder",
     "freeze_encoder",
     "gradient_checkpointing",
@@ -100,8 +100,6 @@ _TC_NON_NAMESPACE_FIELDS = {
     "lr_scheduler_kwargs",
     "lr_scheduler_interval",
     "lr_scheduler_monitor",
-    "lr_min_factor",
-    "lr_drop",
     "optimizer",
     "optimizer_kwargs",
     "optimizer_param_group_overrides",
@@ -114,15 +112,13 @@ _TC_NAMESPACE_FIELDS = set(TrainConfig.model_fields) - _TC_NON_NAMESPACE_FIELDS
 
 
 def _namespace_from_configs(
-    model_config: ModelConfig,
-    train_config: TrainConfig,
-    defaults: ModelDefaults = MODEL_DEFAULTS,
+    model_config: ModelConfig, train_config: TrainConfig, defaults: ModelDefaults = MODEL_DEFAULTS
 ) -> types.SimpleNamespace:
     """Build a ``types.SimpleNamespace`` from configs and architectural defaults.
 
     This function is used by multiple modules as the transitional namespace
     bridge: :func:`rfdetr.models.build_model_from_config`, :func:`rfdetr.models.build_criterion_from_config`, and
-    :func:`rfdetr.detr._build_model_context` all call it directly to build a legacy namespace from configs.
+    :func:`rfdetr.inference._build_model_context` all call it directly to build a legacy namespace from configs.
 
     Args:
         model_config: Architecture configuration.

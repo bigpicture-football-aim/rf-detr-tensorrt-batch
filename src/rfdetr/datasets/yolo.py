@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
 import numpy as np
 import torch
@@ -18,32 +21,53 @@ import yaml
 if TYPE_CHECKING:
     from supervision import Detections
 from numpy.typing import NDArray
-from PIL import Image, ImageDraw, UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 from torchvision.datasets import VisionDataset
 
+from rfdetr.config import MultiScale
 from rfdetr.datasets._aug_utils import resolve_keypoint_flip_pairs
-from rfdetr.datasets._keypoint_schema import (
-    YoloKeypointSchema,
-    _extract_yolo_class_names_from_data,
-    _load_yaml_mapping,
-    infer_yolo_keypoint_schema,
-)
+from rfdetr.datasets._keypoint_schema import YoloKeypointSchema, infer_yolo_keypoint_schema
+from rfdetr.datasets._pillow_worker import image_mode
 from rfdetr.datasets._torchvision import Compose
+from rfdetr.datasets._yolo_yaml import _extract_yolo_class_names_from_data, _load_yaml_mapping
 from rfdetr.datasets.coco import (
+    convert_coco_poly_to_mask,
     make_canvas_transforms,
     make_coco_transforms,
     make_coco_transforms_square_div_64,
     require_canvas_backend,
 )
+from rfdetr.datasets.io_utils import (
+    _IMAGE_READ_ATTEMPTS,
+    _IMAGE_READ_BACKOFF_SECONDS,
+    _MAX_SUBSTITUTIONS,
+    _is_process_resource_error,
+    _KnownUnreadableImageError,
+    decode_image,
+    read_image_or_substitute,
+    read_image_with_retries,
+)
 from rfdetr.datasets.kornia_transforms import is_gpu_postprocess, resolve_backend_for_build
+from rfdetr.utilities.exif import exif_orientation, swaps_axes, swaps_axes_on_load
 from rfdetr.utilities.logger import get_logger
+
+__doctest_requires__ = {"_polygon_to_mask": ["pycocotools"]}
 
 logger = get_logger()
 
 REQUIRED_YOLO_YAML_FILES = ["data.yaml", "data.yml"]
 _VALID_VAL_DIR_NAMES = ("valid", "val")
-REQUIRED_DATA_SUBDIRS = ["images", "labels"]
+#: Deferred log records from split resolution: ``(level, message)`` pairs that the caller emits.
+#: Resolution is consulted by several gates per training run, so a resolver that logged directly
+#: repeated the same fallback message once per gate; returning the records lets the builder — the
+#: one caller that acts on the resolved directories — report each fallback exactly once.
+_ResolutionNotes = tuple[tuple[int, str], ...]
 YOLO_IMAGE_EXTENSIONS = {".bmp", ".dng", ".jpg", ".jpeg", ".mpo", ".png", ".tif", ".tiff", ".webp"}
+#: Seconds a single dataset build may spend pausing between retries of unreadable image headers, summed over all of
+#: them.  Each header that stays unreadable costs about 1.5 s of pauses, so unreadable files scattered through a large
+#: dataset, none of them enough in a row to end the build, would otherwise stall startup for as long as there are files.
+#: Once the budget cannot pay for another full retry, each remaining header is read once, with no pause.
+_BUILD_RETRY_BUDGET_SECONDS = 30.0
 
 
 class YoloSplitUnavailableError(FileNotFoundError):
@@ -77,17 +101,56 @@ def _parse_yolo_polygon(values: list[str]) -> NDArray[np.float32]:
     return np.array(values, dtype=np.float32).reshape(-1, 2)
 
 
+def _bounded_raster_polygon(polygon: NDArray[np.float32], resolution_wh: tuple[int, int]) -> list[float]:
+    """Bound the contour sampled by pycocotools without moving edges inside the image."""
+    extent = np.asarray(resolution_wh, dtype=np.float64)
+    if np.all((polygon >= -extent) & (polygon <= 2 * extent)):
+        return polygon.reshape(-1).tolist()
+
+    # pycocotools samples along entire edges, including offscreen segments. Clip extreme coordinates one
+    # image extent beyond each side so intersections and any connector edges stay outside the visible mask.
+    # Exact intersections keep small frame offsets when endpoints are many orders of magnitude farther away.
+    vertices = [[Fraction(coordinate) for coordinate in point] for point in polygon.tolist()]
+    for axis, size in enumerate(resolution_wh):
+        for boundary, inward in ((Fraction(-size), 1), (Fraction(2 * size), -1)):
+            clipped: list[list[Fraction]] = []
+            for start, end in zip(vertices[-1:] + vertices[:-1], vertices, strict=True):
+                start_inside = inward * (start[axis] - boundary) >= 0
+                end_inside = inward * (end[axis] - boundary) >= 0
+                if start_inside != end_inside and boundary not in (start[axis], end[axis]):
+                    other_axis = 1 - axis
+                    position = (boundary - start[axis]) / (end[axis] - start[axis])
+                    intersection = start.copy()
+                    intersection[axis] = boundary
+                    intersection[other_axis] += position * (end[other_axis] - start[other_axis])
+                    clipped.append(intersection)
+                if end_inside:
+                    clipped.append(end)
+            vertices = clipped
+    return [float(coordinate) for vertex in vertices for coordinate in vertex]
+
+
 def _polygon_to_mask(polygon: NDArray[np.float32], resolution_wh: tuple[int, int]) -> NDArray[np.bool_]:
-    """Rasterize a polygon into a dense boolean mask.
+    """Rasterize continuous polygon coordinates into a dense boolean mask.
+
+    The COCO rasterizer fills columns 2 to 5 for a rectangle from x=2 to x=6. It uses the same sampling for
+    identical pixel vertices in both formats. YOLO scales normalized coordinates in float32 and clips extreme
+    contours outside the image to bound rasterization work.
 
     TODO: remove once supervision ships a direct CompactMask.from_polygon factory;
     at that point the dense intermediate array is no longer needed.
+
+    Examples:
+        >>> square = np.array([[2, 0], [6, 0], [6, 3], [2, 3]], dtype=np.float32)
+        >>> int(_polygon_to_mask(square, (8, 6)).sum())
+        12
     """
     width, height = resolution_wh
-    mask = Image.new("L", (width, height), 0)
-    if polygon.size > 0:
-        ImageDraw.Draw(mask).polygon([tuple(point) for point in polygon.tolist()], fill=1)
-    return np.array(mask, dtype=bool)
+    vertices = _bounded_raster_polygon(polygon, resolution_wh)
+    # Loading a YOLO sample builds a CPU NumPy mask even when training sets another default tensor device.
+    with torch.device("cpu"):
+        mask = convert_coco_poly_to_mask([[vertices]], height=height, width=width)[0]
+    return mask.numpy().astype(bool)
 
 
 def _polygons_to_masks(polygons: tuple[NDArray[np.float32], ...], resolution_wh: tuple[int, int]) -> NDArray[np.bool_]:
@@ -103,11 +166,15 @@ def _polygons_to_masks(polygons: tuple[NDArray[np.float32], ...], resolution_wh:
 
 
 def _list_yolo_image_paths(images_directory_path: str) -> list[str]:
-    """List YOLO image files in a stable order."""
+    """List YOLO image files in a stable order, leaving out hidden files.
+
+    A hidden file such as ``._name.jpg``, the metadata macOS writes next to each file on exFAT and network drives, is
+    not an image, and Ultralytics does not list it either.
+    """
     return sorted(
         str(path)
         for path in Path(images_directory_path).iterdir()
-        if path.is_file() and path.suffix.lower() in YOLO_IMAGE_EXTENSIONS
+        if not path.name.startswith(".") and path.is_file() and path.suffix.lower() in YOLO_IMAGE_EXTENSIONS
     )
 
 
@@ -134,6 +201,9 @@ class _LazyYoloSample:
     class_id: NDArray[np.int64]
     polygons: tuple[NDArray[np.float32], ...]
     keypoints: NDArray[np.float32]
+    # False when the image header could not be read while the dataset was built with ``skip_unreadable``: the labels
+    # were validated but not kept (they need the image size), so the sample must be substituted, never returned.
+    readable: bool = True
 
     def to_detections(self) -> Detections:
         """Materialize the current sample as a supervision ``Detections`` object."""
@@ -161,6 +231,8 @@ class _LazyYoloDetectionDataset:
     def __init__(self, classes: list[str], samples: list[_LazyYoloSample]) -> None:
         self.classes = classes
         self._samples = samples
+        #: Input channel count images are decoded for; ``YoloDetection`` sets it from its own ``num_channels``.
+        self.num_channels = 3
 
     def __len__(self) -> int:
         return len(self._samples)
@@ -168,11 +240,23 @@ class _LazyYoloDetectionDataset:
     def __getitem__(self, idx: int) -> tuple[str, NDArray[np.uint8], Detections]:
         sample = self._samples[idx]
         try:
-            with Image.open(sample.image_path) as image:
-                rgb_image = np.array(image.convert("RGB"))
+            rgb_image = self.read_image(idx)
         except (FileNotFoundError, OSError, UnidentifiedImageError) as exc:
             raise ValueError(f"Could not read image from path: {sample.image_path}") from exc
         return sample.image_path, rgb_image, sample.to_detections()
+
+    def read_image(self, idx: int) -> NDArray[np.uint8]:
+        """Decode the RGB pixels of one sample, raising the decoder's own ``OSError`` when the file is unreadable.
+
+        A sample whose header was unreadable when the dataset was built raises ``OSError`` without touching the file,
+        because it carries no labels to pair with the pixels.  That error is the subclass
+        :func:`~rfdetr.datasets.io_utils.read_image_with_retries` does not retry, since every read would fail.
+        """
+        sample = self._samples[idx]
+        if not sample.readable:
+            raise _KnownUnreadableImageError("image header was unreadable when the dataset was built")
+        rgb_image, _ = decode_image(Path(sample.image_path), num_channels=self.num_channels)
+        return rgb_image
 
     def get_image_info(self, idx: int) -> _LazyYoloSample:
         """Return lightweight metadata without loading pixels or dense masks."""
@@ -207,7 +291,7 @@ def _parse_yolo_label_line(
         when ``parse_polygons=False``.
 
     Raises:
-        ValueError: If the line is malformed or the class ID is out of range.
+        ValueError: If the line is malformed, the coordinates are non-finite, or the class ID is out of range.
     """
     if len(values) < 5:
         raise ValueError(
@@ -237,37 +321,47 @@ def _parse_yolo_label_line(
             f"class ID {cid} is out of range for dataset with {num_classes} classes "
             f"(valid range 0\u2013{num_classes - 1})."
         )
-    if len(values) == 5:
-        box = _parse_yolo_box(values[1:])
-        # Skip polygon creation on the detection path — only the bbox is needed.
-        polygon: NDArray[np.float32] | None = _box_to_polygon(box) if parse_polygons else None
-    else:
-        try:
-            _raw_polygon = _parse_yolo_polygon(values[1:])
-        except ValueError as exc:
-            raise ValueError(
-                f"Malformed polygon in {str(label_path)!r} at line {line_num}: "
-                f"could not parse coordinate values as floats."
-            ) from exc
-        box = np.array(
-            [
-                np.min(_raw_polygon[:, 0]),
-                np.min(_raw_polygon[:, 1]),
-                np.max(_raw_polygon[:, 0]),
-                np.max(_raw_polygon[:, 1]),
-            ],
-            dtype=np.float32,
+    # Report float32 conversion and scaling overflow with the source label location.
+    with np.errstate(over="ignore", invalid="ignore"):
+        if len(values) == 5:
+            try:
+                box = _parse_yolo_box(values[1:])
+            except ValueError as exc:
+                raise ValueError(
+                    f"Malformed label in {str(label_path)!r} at line {line_num}: could not parse box values as floats."
+                ) from exc
+            # Skip polygon creation on the detection path — only the bbox is needed.
+            polygon: NDArray[np.float32] | None = _box_to_polygon(box) if parse_polygons else None
+        else:
+            try:
+                _raw_polygon = _parse_yolo_polygon(values[1:])
+            except ValueError as exc:
+                raise ValueError(
+                    f"Malformed polygon in {str(label_path)!r} at line {line_num}: "
+                    f"could not parse coordinate values as floats."
+                ) from exc
+            box = np.array(
+                [
+                    np.min(_raw_polygon[:, 0]),
+                    np.min(_raw_polygon[:, 1]),
+                    np.max(_raw_polygon[:, 0]),
+                    np.max(_raw_polygon[:, 1]),
+                ],
+                dtype=np.float32,
+            )
+            # On the detection path, _raw_polygon was only needed for bbox extraction;
+            # skip the pixel-space conversion to avoid a redundant allocation.
+            polygon = _raw_polygon if parse_polygons else None
+        xyxy_px = box * np.array([width, height, width, height], dtype=np.float32)
+    # The polygon bounds also expose any non-finite vertex before clipping.
+    if not np.isfinite(xyxy_px).all():
+        raise ValueError(
+            f"Malformed label in {str(label_path)!r} at line {line_num}: non-finite box or polygon coordinates."
         )
-        # On the detection path, _raw_polygon was only needed for bbox extraction;
-        # skip the pixel-space conversion to avoid a redundant allocation.
-        polygon = _raw_polygon if parse_polygons else None
-    xyxy_px = box * np.array([width, height, width, height], dtype=np.float32)
     if polygon is None:
         return cid, xyxy_px, None
-    polygon_px = polygon * np.array([width, height], dtype=np.float32)
-    polygon_px[:, 0] = np.clip(polygon_px[:, 0], 0.0, float(width - 1))
-    polygon_px[:, 1] = np.clip(polygon_px[:, 1], 0.0, float(height - 1))
-    return cid, xyxy_px, polygon_px.astype(np.float32)
+    # Preserve edge intersections by giving the rasterizer the original pixel-space vertices.
+    return cid, xyxy_px, polygon * np.array([width, height], dtype=np.float32)
 
 
 def _parse_yolo_pose_label_line(
@@ -349,6 +443,166 @@ def _parse_yolo_pose_label_line(
     return cid, xyxy_px, keypoints
 
 
+def _read_image_size(image_path: str) -> tuple[int, int]:
+    """Return the upright ``(width, height)`` from an image header without decoding its pixels."""
+    with Image.open(image_path) as image:
+        width, height = image.size
+        # YOLO coordinates are relative to the photo as shown upright, which is how decode_image returns it. Pillow
+        # turns a TIFF itself, but swaps the size of one turned only by its XMP packet when it loads the pixels.
+        if swaps_axes(exif_orientation(image)) or swaps_axes_on_load(image):
+            width, height = height, width
+    return width, height
+
+
+def _read_image_size_as_oserror(image_path: str) -> tuple[int, int]:
+    """Return the upright ``(width, height)`` of an image header, reporting a corrupt header as ``OSError``.
+
+    Pillow raises a plain ``ValueError`` (for example ``Truncated pHYs chunk``) or ``SyntaxError`` from ``Image.open``
+    for some corrupt files instead of the ``OSError`` it raises for a truncated or unidentifiable one.  A reader that
+    keeps unreadable images as samples to substitute catches ``OSError`` only, so the other two are converted here.
+    The default path, which raises on the first failure, uses :func:`_read_image_size` directly and keeps the decoder's
+    own error.
+
+    Args:
+        image_path: Path of the image file.
+
+    Returns:
+        The upright ``(width, height)``.
+
+    Raises:
+        OSError: If the file cannot be read, or Pillow reports its header as corrupt, chained from that error.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     path = Path(tmp) / "image.png"
+        ...     Image.new("RGB", (16, 12)).save(path)
+        ...     _read_image_size_as_oserror(str(path))
+        (16, 12)
+    """
+    try:
+        return _read_image_size(image_path)
+    except (ValueError, SyntaxError) as exc:
+        raise OSError(f"corrupt image header: {exc}") from exc
+
+
+def _retry_pause_seconds(failed_attempts: int) -> float:
+    """Return the seconds :func:`~rfdetr.datasets.io_utils.read_image_with_retries` pauses after failed reads.
+
+    The pause after attempt ``k`` is ``k`` times the backoff, and the last attempt is followed by none.
+
+    Args:
+        failed_attempts: Number of reads of one image that raised ``OSError``.
+
+    Returns:
+        The total pause in seconds.
+
+    Examples:
+        >>> _retry_pause_seconds(0)
+        0.0
+        >>> _retry_pause_seconds(1) == _IMAGE_READ_BACKOFF_SECONDS
+        True
+        >>> _retry_pause_seconds(_IMAGE_READ_ATTEMPTS) == _retry_pause_seconds(_IMAGE_READ_ATTEMPTS - 1)
+        True
+    """
+    pauses = range(1, min(failed_attempts, _IMAGE_READ_ATTEMPTS - 1) + 1)
+    return float(sum(_IMAGE_READ_BACKOFF_SECONDS * attempt for attempt in pauses))
+
+
+class _BudgetedHeaderReader:
+    """Read image headers with retries until their pauses add up to a total budget, then read each header once.
+
+    Args:
+        budget_seconds: Total seconds the retries of all headers read through this instance may pause.  A header is only
+            retried while the budget can still pay for every pause of a full retry, so the sum never exceeds it.
+    """
+
+    def __init__(self, budget_seconds: float = _BUILD_RETRY_BUDGET_SECONDS) -> None:
+        self._budget = budget_seconds
+        self._remaining = budget_seconds
+        self._exhausted_logged = False
+
+    def __call__(self, image_path: str) -> tuple[int, int]:
+        """Return the upright ``(width, height)`` of one image header.
+
+        Args:
+            image_path: Path of the image file.
+
+        Returns:
+            The upright ``(width, height)``.
+
+        Raises:
+            OSError: If the header is unreadable after its retries, or after its single read once the budget is spent.
+        """
+        if self._remaining < _retry_pause_seconds(_IMAGE_READ_ATTEMPTS):
+            if not self._exhausted_logged:
+                self._exhausted_logged = True
+                logger.warning(
+                    "The retry pauses of this dataset build used up their %.0f s budget. The remaining image headers "
+                    "are read once each, without a retry, so one that fails from now on is not given a second chance.",
+                    self._budget,
+                )
+            return _read_image_size_as_oserror(image_path)
+
+        failed_attempts = 0
+
+        def read() -> tuple[int, int]:
+            nonlocal failed_attempts
+            try:
+                return _read_image_size_as_oserror(image_path)
+            except OSError:
+                failed_attempts += 1
+                raise
+
+        try:
+            return read_image_with_retries(read, image_path)
+        finally:
+            self._remaining -= _retry_pause_seconds(failed_attempts)
+
+
+def _raise_unreadable_run(run: Sequence[tuple[int, str, OSError]]) -> NoReturn:
+    """Raise the error for a run of consecutive samples whose image headers were all unreadable at build time.
+
+    The wording matches :func:`~rfdetr.datasets.io_utils.read_image_or_substitute`, which raises for the same run at
+    the first read: a failure this widespread points at the dataset or its filesystem, not at one file.
+
+    Args:
+        run: The run in dataset order, as ``(sample index, image path, failure)`` triples; never empty.
+
+    Raises:
+        RuntimeError: Always, naming the first sample of the run and chained from its failure.
+
+    Examples:
+        >>> try:
+        ...     _raise_unreadable_run([(4, "a.jpg", OSError("boom"))])
+        ... except RuntimeError as exc:
+        ...     print(str(exc).split(":")[0])
+        1 consecutive samples were unreadable starting at sample 4 (a.jpg) while the dataset was built
+    """
+    first_index, first_path, first_failure = run[0]
+    raise RuntimeError(
+        f"{len(run)} consecutive samples were unreadable starting at sample {first_index} ({first_path}) while the "
+        f"dataset was built: {first_failure}. The dataset or the filesystem holding it is broken, not a single file."
+    ) from first_failure
+
+
+def _label_file_key(handle: TextIO, name: str) -> tuple[int, int] | str:
+    """Identify an open label file across hard links and case aliases.
+
+    Args:
+        handle: The open file from which the labels were read.
+        name: Label filename within this split's single labels directory.
+
+    Returns:
+        Device and inode, or the filename if the filesystem cannot supply an identity.
+    """
+    try:
+        info = os.fstat(handle.fileno())
+    except OSError:
+        return name
+    return (info.st_dev, info.st_ino) if info.st_ino else name
+
+
 def _build_yolo_samples(
     img_folder: str,
     lb_folder: str,
@@ -357,6 +611,7 @@ def _build_yolo_samples(
     include_polygons: bool,
     include_keypoints: bool = False,
     keypoint_schema: YoloKeypointSchema | None = None,
+    skip_unreadable: bool = False,
 ) -> tuple[list[str], list[_LazyYoloSample]]:
     """Build the class list and sample list shared by both YOLO builder functions.
 
@@ -377,10 +632,27 @@ def _build_yolo_samples(
         keypoint_schema: Keypoint schema describing class names, per-class keypoint counts, OKS sigmas, keypoint names,
             flip index, and keypoint dimensionality.  When ``None`` and ``include_keypoints=True`` the schema is
             auto-inferred from ``data_file`` via :func:`infer_yolo_keypoint_schema`.
+        skip_unreadable: When ``True`` a failed header read is retried, until the pauses of all retries in this build
+            add up to ``_BUILD_RETRY_BUDGET_SECONDS``; each header read after that is read once, with no retry.  An
+            image whose header stays unreadable is kept as a sample marked ``readable=False`` with no labels, instead of
+            raising.  Its label file is still parsed, so a malformed one raises.  More than ``_MAX_SUBSTITUTIONS`` such
+            images in a row, counting on from the last sample to the first as a read-time substitution does, or every
+            image of a dataset too small to have that many, raises :class:`RuntimeError` instead.  A header read that
+            fails because this process ran out of file descriptors, memory or processes is retried the same way, but
+            then raises its ``OSError``: the file is no less readable, so its sample is not marked.
 
     Returns:
         A ``(classes, samples)`` tuple where ``classes`` is the ordered list of class names and ``samples`` is a list of
         :class:`_LazyYoloSample` objects.
+
+    Raises:
+        ValueError: If a label file is malformed, or both ``include_polygons`` and ``include_keypoints`` are ``True``.
+        RuntimeError: If ``skip_unreadable`` is ``True`` and the image headers are unreadable for the whole dataset or
+            for more than ``_MAX_SUBSTITUTIONS`` consecutive samples, a run that ends the dataset and continues from
+            its first sample included: the dataset or its filesystem is broken, and the run would only fail at its
+            first read.
+        OSError: If ``skip_unreadable`` is ``True`` and a header read still fails after its retries because this
+            process ran out of a resource (see :func:`~rfdetr.datasets.io_utils._is_process_resource_error`).
 
     Examples:
         >>> # Used internally by _build_lazy_yolo_detection_dataset and
@@ -399,11 +671,50 @@ def _build_yolo_samples(
         num_keypoints = 0
         keypoint_dim = 0
     samples: list[_LazyYoloSample] = []
+    # Remember the first key for each filename even if the filesystem only sometimes provides an inode.
+    label_keys: dict[str, tuple[int, int] | str] = {}
+    # A None owner means this file has already been reported.
+    label_owners: dict[tuple[int, int] | str, str | None] = {}
+    # The unreadable headers met in a row, as (sample index, image path, failure): each costs a full retry, so a run
+    # longer than the substitutions ``read_image_or_substitute`` would try ends the build instead of stalling it.
+    unreadable_run: list[tuple[int, str, OSError]] = []
+    # The run that began at the first sample, saved when the first readable header ends it (``None`` until then). A
+    # read-time substitution wraps around the end of the dataset, so a run at the end continues into it.
+    leading_run: list[tuple[int, str, OSError]] | None = None
+    # Retries every unreadable header until their total pause reaches a budget, so unreadable files scattered through a
+    # large dataset, which no run bound catches, cannot stall the build either.
+    header_reader = _BudgetedHeaderReader()
 
     for image_path in _list_yolo_image_paths(img_folder):
         label_path = Path(lb_folder) / f"{Path(image_path).stem}.txt"
-        with Image.open(image_path) as image:
-            width, height = image.size
+        readable = True
+        if skip_unreadable:
+            try:
+                width, height = header_reader(image_path)
+            except OSError as exc:
+                if _is_process_resource_error(exc):
+                    # This process ran out of file descriptors, memory or processes, which says nothing about the file:
+                    # marking it unreadable would replace a healthy image for the whole run, so the build ends instead,
+                    # as a read during training does.
+                    raise
+                # Keep the sample so indices and the dataset length do not change; its labels are still parsed below,
+                # against a nominal size, so that a malformed label file raises as it would for a readable image.
+                logger.error(
+                    "Image %s (sample %d) has an unreadable header: %s. It will be substituted when it is requested.",
+                    image_path,
+                    len(samples),
+                    exc,
+                )
+                readable, width, height = False, 1, 1
+                unreadable_run.append((len(samples), image_path, exc))
+                if len(unreadable_run) > _MAX_SUBSTITUTIONS:
+                    _raise_unreadable_run(unreadable_run)
+            else:
+                if leading_run is None:
+                    leading_run = list(unreadable_run)
+                unreadable_run.clear()
+        else:
+            width, height = _read_image_size(image_path)
 
         xyxy: list[NDArray[np.float32]] = []
         class_id: list[int] = []
@@ -411,37 +722,56 @@ def _build_yolo_samples(
         keypoints: list[NDArray[np.float32]] = []
         if label_path.exists():
             with label_path.open(encoding="utf-8") as handle:
-                lines = [line.strip() for line in handle if line.strip()]
-            for i, line in enumerate(lines):
-                values = line.split()
-                if include_keypoints:
-                    cid, xyxy_px, keypoints_px = _parse_yolo_pose_label_line(
-                        values,
-                        i + 1,
-                        label_path,
-                        len(classes),
-                        width,
-                        height,
-                        num_keypoints=num_keypoints,
-                        keypoint_dim=keypoint_dim,
-                    )
-                    polygon_px = None
-                    keypoints.append(keypoints_px)
-                else:
-                    cid, xyxy_px, polygon_px = _parse_yolo_label_line(
-                        values,
-                        i + 1,
-                        label_path,
-                        len(classes),
-                        width,
-                        height,
-                        parse_polygons=include_polygons,
-                    )
-                class_id.append(cid)
-                xyxy.append(xyxy_px)
-                if include_polygons and polygon_px is not None:
-                    polygons.append(polygon_px)
+                for line_num, line in enumerate(handle, start=1):
+                    values = line.split()
+                    if not values:
+                        continue
+                    if include_keypoints:
+                        cid, xyxy_px, keypoints_px = _parse_yolo_pose_label_line(
+                            values=values,
+                            line_num=line_num,
+                            label_path=label_path,
+                            num_classes=len(classes),
+                            width=width,
+                            height=height,
+                            num_keypoints=num_keypoints,
+                            keypoint_dim=keypoint_dim,
+                        )
+                        polygon_px = None
+                        keypoints.append(keypoints_px)
+                    else:
+                        cid, xyxy_px, polygon_px = _parse_yolo_label_line(
+                            values=values,
+                            line_num=line_num,
+                            label_path=label_path,
+                            num_classes=len(classes),
+                            width=width,
+                            height=height,
+                            parse_polygons=include_polygons,
+                        )
+                    class_id.append(cid)
+                    xyxy.append(xyxy_px)
+                    if include_polygons and polygon_px is not None:
+                        polygons.append(polygon_px)
 
+                if readable and class_id:
+                    name = label_path.name
+                    if name not in label_keys:
+                        label_keys[name] = _label_file_key(handle, name)
+                    key = label_keys[name]
+                    first_image = label_owners.setdefault(key, image_path)
+                    if first_image is not None and first_image != image_path:
+                        logger.warning(
+                            "YOLO label file %s is shared by %s and %s. Both images will use its annotations. "
+                            "Use distinct image stems and label files if this is unintended.",
+                            label_path,
+                            first_image,
+                            image_path,
+                        )
+                        label_owners[key] = None
+
+        if not readable:
+            xyxy, class_id, polygons, keypoints = [], [], [], []
         samples.append(
             _LazyYoloSample(
                 image_path=image_path,
@@ -455,13 +785,37 @@ def _build_yolo_samples(
                     if keypoints
                     else np.zeros((0, num_keypoints, 3), dtype=np.float32)
                 ),
+                readable=readable,
             )
+        )
+
+    if samples and len(unreadable_run) == len(samples):
+        # Too few samples for the run bound above to trip, yet none is readable: the dataset is as broken as one that
+        # tripped it, and would otherwise build and fail only at its first read.
+        _raise_unreadable_run(unreadable_run)
+    if leading_run is not None and len(unreadable_run) + len(leading_run) > _MAX_SUBSTITUTIONS:
+        # Neither run tripped the bound above, but a read-time substitution wraps around the end of the dataset, so the
+        # trailing run and the leading one are one run for the first sample of the trailing one: it would find
+        # ``_MAX_SUBSTITUTIONS`` unreadable candidates and raise in the middle of an epoch.
+        _raise_unreadable_run(unreadable_run + leading_run)
+
+    # Each failure above logged its own error; this one line adds what none of them says: how many samples were
+    # frozen, and that they stay that way for the run. ``unreadable_run`` only holds the last run, so count the samples.
+    num_unreadable = sum(not sample.readable for sample in samples)
+    if num_unreadable:
+        logger.warning(
+            "%d of %d samples had an unreadable image header while the dataset was built. They stay substituted for "
+            "the rest of the run, even if their files become readable later, because their labels were not kept.",
+            num_unreadable,
+            len(samples),
         )
 
     return classes, samples
 
 
-def _build_lazy_yolo_detection_dataset(img_folder: str, lb_folder: str, data_file: str) -> _LazyYoloDetectionDataset:
+def _build_lazy_yolo_detection_dataset(
+    img_folder: str, lb_folder: str, data_file: str, skip_unreadable: bool = False
+) -> _LazyYoloDetectionDataset:
     """Build a YOLO detection dataset that stores bounding boxes lazily.
 
     Unlike :func:`_build_lazy_yolo_segmentation_dataset`, this function does not store polygon coordinates or dense
@@ -474,36 +828,41 @@ def _build_lazy_yolo_detection_dataset(img_folder: str, lb_folder: str, data_fil
         img_folder: Path to the directory containing images.
         lb_folder: Path to the directory containing YOLO ``.txt`` label files.
         data_file: Path to the ``data.yaml`` / ``data.yml`` file with class names.
+        skip_unreadable: Keep an image whose header is unreadable as a sample to substitute, instead of raising.
 
     Returns:
         A :class:`_LazyYoloDetectionDataset` whose ``__getitem__`` loads pixel data on demand and returns
         ``sv.Detections`` without mask information.
     """
-    classes, samples = _build_yolo_samples(img_folder, lb_folder, data_file, include_polygons=False)
+    classes, samples = _build_yolo_samples(
+        img_folder, lb_folder, data_file, include_polygons=False, skip_unreadable=skip_unreadable
+    )
     return _LazyYoloDetectionDataset(classes=classes, samples=samples)
 
 
-def _build_lazy_yolo_segmentation_dataset(img_folder: str, lb_folder: str, data_file: str) -> _LazyYoloDetectionDataset:
+def _build_lazy_yolo_segmentation_dataset(
+    img_folder: str, lb_folder: str, data_file: str, skip_unreadable: bool = False
+) -> _LazyYoloDetectionDataset:
     """Build a YOLO dataset that stores polygons and rasterizes masks on demand.
 
     Args:
         img_folder: Path to the directory containing images.
         lb_folder: Path to the directory containing YOLO ``.txt`` label files.
         data_file: Path to the ``data.yaml`` / ``data.yml`` file with class names.
+        skip_unreadable: Keep an image whose header is unreadable as a sample to substitute, instead of raising.
 
     Returns:
         A :class:`_LazyYoloDetectionDataset` whose ``__getitem__`` loads pixel data on demand and rasterizes polygon
         masks into dense boolean tensors.
     """
-    classes, samples = _build_yolo_samples(img_folder, lb_folder, data_file, include_polygons=True)
+    classes, samples = _build_yolo_samples(
+        img_folder, lb_folder, data_file, include_polygons=True, skip_unreadable=skip_unreadable
+    )
     return _LazyYoloDetectionDataset(classes=classes, samples=samples)
 
 
 def _build_lazy_yolo_keypoint_dataset(
-    img_folder: str,
-    lb_folder: str,
-    data_file: str,
-    keypoint_schema: YoloKeypointSchema,
+    img_folder: str, lb_folder: str, data_file: str, keypoint_schema: YoloKeypointSchema, skip_unreadable: bool = False
 ) -> _LazyYoloDetectionDataset:
     """Build a YOLO pose dataset that stores keypoints without dense masks."""
     classes, samples = _build_yolo_samples(
@@ -513,14 +872,13 @@ def _build_lazy_yolo_keypoint_dataset(
         include_polygons=False,
         include_keypoints=True,
         keypoint_schema=keypoint_schema,
+        skip_unreadable=skip_unreadable,
     )
     return _LazyYoloDetectionDataset(classes=classes, samples=samples)
 
 
 def _build_coco_api_from_samples(
-    classes: list[str],
-    dataset: Any,
-    keypoint_schema: YoloKeypointSchema | None = None,
+    classes: list[str], dataset: Any, keypoint_schema: YoloKeypointSchema | None = None
 ) -> Any:
     """Build an in-memory ``pycocotools.COCO`` object from YOLO lazy samples.
 
@@ -598,55 +956,153 @@ def _build_coco_api_from_samples(
     return coco
 
 
+def find_yolo_data_file(dataset_dir: str | Path, default: Path | None = None) -> Path | None:
+    """Return the YOLO data file of a dataset root.
+
+    The names in :data:`REQUIRED_YOLO_YAML_FILES` are probed in order, so ``data.yaml``
+    wins over ``data.yml`` when a root holds both.
+
+    Args:
+        dataset_dir: Dataset root that may contain ``data.yaml`` or ``data.yml``.
+        default: Returned when the root holds neither name. Callers that only need to know
+            whether a YOLO config exists leave it ``None``; a caller that must name a path
+            in an error message passes a concrete one.
+
+    Returns:
+        The first existing data file, or *default* when the root holds none.
+
+    Examples:
+        >>> find_yolo_data_file("/missing") is None
+        True
+    """
+    root = Path(dataset_dir)
+    for filename in REQUIRED_YOLO_YAML_FILES:
+        data_file = root / filename
+        if data_file.exists():
+            return data_file
+    return default
+
+
+def find_yolo_train_images(dataset_dir: str | Path) -> Path | None:
+    """Return the training image directory of a YOLO dataset root.
+
+    Format detection asks only whether a root ships YOLO training images. This is the supported
+    entry point for that question: it keeps the split-resolution rules — a YAML ``train:`` path,
+    the ``path:`` base, and the Roboflow directory convention — inside this module, so a caller
+    does not import the resolver to ask.
+
+    Labels are not required. A declared training directory with no derivable ``labels`` sibling
+    still identifies the dataset as YOLO, matching the legacy ``train/images`` rule and keeping
+    background-only and not-yet-labelled datasets — which the loader reads — detectable.
+    Building a split still needs labels; see :func:`_resolve_yolo_split_dirs`.
+
+    Args:
+        dataset_dir: Dataset root that may contain ``data.yaml`` or ``data.yml``.
+
+    Returns:
+        The training image directory, or ``None`` when the root holds no YOLO data file or no
+        training image directory resolves from it.
+
+    Examples:
+        >>> find_yolo_train_images("/missing") is None
+        True
+    """
+    root = Path(dataset_dir)
+    data_file = find_yolo_data_file(root)
+    if data_file is None:
+        return None
+    resolved, notes = _resolve_split_from_yaml(root, data_file, "train")
+    # Detection runs before anything is built, so every rejection is reported at debug level
+    # only: the builder emits the same records at their own level once it commits to a split.
+    for _, note_message in notes:
+        logger.debug(note_message)
+    if resolved is not None:
+        return resolved[0]
+    try:
+        declared, _ = _declared_split_images(root, data_file, "train")
+    except (OSError, ValueError, TypeError, yaml.YAMLError):
+        declared = None  # an unreadable data file cannot declare images; try the convention
+    if declared is not None:
+        nested_images = declared / "images"
+        return nested_images if nested_images.is_dir() else declared
+    images_dir, _ = _resolve_yolo_split_dirs(root, data_file, "train")
+    return images_dir if _usable_split_dir(images_dir, root) else None
+
+
 def is_valid_yolo_dataset(dataset_dir: str) -> bool:
-    """Checks if the specified dataset directory is in yolo format.
+    """Check for a YOLO YAML file and resolvable training and validation directories.
 
-    We accept a dataset to be in yolo format if the following conditions are met:
-    - The dataset_dir contains a data.yaml or data.yml file
-    - The dataset_dir contains "train" and either "valid" or "val" subdirectories,
-      each containing "images" and "labels" subdirectories
-    - The "test" subdirectory is optional
+    Image and label directories follow :func:`_resolve_yolo_split_dirs`, including
+    YAML split paths and the Roboflow filesystem fallback. The test split is optional.
 
-    .. note::
-        This is a coarse filesystem pre-check and intentionally does **not**
-        consult ``data.yaml`` split path keys.  Actual split directories are
-        resolved by :func:`_resolve_yolo_split_dirs`, which reads the YAML
-        first and falls back to the filesystem convention.  When both ``valid/``
-        and ``val/`` exist but YAML declares the non-priority one, the two
-        functions may pick different directories — this is by design; the
-        validity gate is a cheap early filter only.  When ``valid/`` exists,
-        it takes precedence over ``val/``.
+    Args:
+        dataset_dir: Path to the dataset root containing ``data.yaml`` or ``data.yml``.
 
     Returns:
         ``True`` if the directory satisfies all YOLO format requirements,
         ``False`` otherwise.
     """
-    contains_required_yolo_yaml = any(
-        os.path.exists(os.path.join(dataset_dir, yaml_file)) for yaml_file in REQUIRED_YOLO_YAML_FILES
+    root = Path(dataset_dir)
+    data_file = find_yolo_data_file(root)
+    if data_file is None:
+        return False
+    return all(
+        _usable_split_dir(directory, root)
+        for split in ("train", "val")
+        for directory in _resolve_yolo_split_dirs(root, data_file, split)
     )
-    has_train = os.path.exists(os.path.join(dataset_dir, "train"))
-    has_val = any(os.path.exists(os.path.join(dataset_dir, d)) for d in _VALID_VAL_DIR_NAMES)
-    contains_required_split_dirs = has_train and has_val
-
-    val_dir_name = next(
-        (d for d in _VALID_VAL_DIR_NAMES if os.path.exists(os.path.join(dataset_dir, d))),
-        "valid",
-    )
-    active_splits = ["train", val_dir_name]
-    contains_required_data_subdirs = all(
-        os.path.exists(os.path.join(dataset_dir, split_dir, data_subdir))
-        for split_dir in active_splits
-        for data_subdir in REQUIRED_DATA_SUBDIRS
-    )
-    return contains_required_yolo_yaml and contains_required_split_dirs and contains_required_data_subdirs
 
 
-def _parse_yaml_split_dirs(root: Path, data_file: Path, split: str) -> tuple[Path, Path] | None:
-    """Parse ``data_file`` and resolve image/label dirs for ``split``.
+def _within_root(candidate: Path, root: Path) -> bool:
+    """Report whether *candidate* stays inside *root* once symlinks are followed.
 
-    Returns ``None`` when the YAML declares no usable path for the requested
-    split, the resolved path does not exist on disk, or a path traversal is
-    detected.
+    The check is total: an unresolvable candidate counts as outside *root* rather than
+    propagating out of the caller, because every caller uses it to choose between a
+    declared path and the filesystem fallback.
+
+    Args:
+        candidate: Path to test. It need not exist.
+        root: Dataset root that must contain *candidate*.
+
+    Returns:
+        ``True`` when the resolved candidate is *root* itself or lives under it.
+
+    Examples:
+        >>> _within_root(Path("/data/ds/train/images"), Path("/data/ds"))
+        True
+        >>> _within_root(Path("/data/other/images"), Path("/data/ds"))
+        False
+    """
+    try:
+        candidate.resolve().relative_to(root.resolve())
+    except ValueError:
+        return False  # resolved candidate lies outside root
+    except (OSError, RuntimeError):
+        # A symlink loop raises RuntimeError from resolve() up to Python 3.12 and OSError
+        # on some platforms; either way the candidate is unusable, not a reason to crash.
+        return False
+    return True
+
+
+def _usable_split_dir(candidate: Path, root: Path) -> bool:
+    """Report whether *candidate* is a directory this dataset may read.
+
+    Applies containment to whatever resolution returned, so a conventional ``train/images``
+    symlinked out of the dataset root is refused exactly like a YAML declaration pointing
+    there. Resolving both sides leaves a dataset whose whole root is a symlink untouched.
+
+    Args:
+        candidate: Resolved split directory.
+        root: Dataset root that must contain it.
+
+    Returns:
+        ``True`` when *candidate* is an existing directory inside *root*.
+    """
+    return candidate.is_dir() and _within_root(candidate, root)
+
+
+def _declared_split_path(root: Path, data_file: Path, split: str) -> tuple[Path | None, _ResolutionNotes]:
+    """Join the image path a YAML declares for ``split`` onto its ``path:`` base, without checking it.
 
     Raises:
         OSError: File I/O failure reading ``data_file``.
@@ -660,48 +1116,58 @@ def _parse_yaml_split_dirs(root: Path, data_file: Path, split: str) -> tuple[Pat
         split: One of ``"train"``, ``"val"``, or ``"test"``.
 
     Returns:
-        ``(images_dir, labels_dir)`` on success, or ``None`` to signal fallback.
+        ``(declared_path, notes)``, or ``(None, ())`` when the YAML declares nothing for the split. The path may lie
+        outside *root* or not exist.
     """
-    data = _load_yaml_mapping(data_file)
-    yaml_base = Path(data.get("path", "")) if data.get("path") else root
-    if not yaml_base.is_absolute():
-        yaml_base = root / yaml_base
+    data = _load_yaml_mapping(data_file, check_names=False)
+    declared_base = data.get("path")
+    base_notes: _ResolutionNotes = ()
+    if declared_base:
+        yaml_base = Path(declared_base)
+        if not yaml_base.is_absolute():
+            # A relative ``path:`` is declared against the dataset root. Only a declared base is
+            # joined onto the root — joining the root onto itself doubled a relative root.
+            joined_base = root / yaml_base
+            if joined_base.is_dir():
+                yaml_base = joined_base
+            else:
+                # Ultralytics resolves a relative ``path:`` against its datasets directory, whose
+                # default is the YAML file's own directory. A stock ``coco8.yaml`` therefore pairs
+                # ``path: coco8`` with a root already named ``coco8``, and joining the two would
+                # look for a ``coco8`` child that does not exist.
+                yaml_base = root
+                base_notes = (
+                    (
+                        logging.INFO,
+                        f"YOLO data file {data_file} declares path {declared_base!r}, which is not a directory "
+                        f"under {root} — resolving splits against the dataset root instead.",
+                    ),
+                )
+    else:
+        yaml_base = root
 
     raw_path: str | None = data.get(split)
     if raw_path is None and split == "val":
         raw_path = data.get("valid")
 
     if raw_path is None:
-        return None
+        return None, ()  # nothing declared for this split, so the base was never used
 
-    split_images = yaml_base / raw_path
-    # Path traversal guard: reject yaml-declared paths that escape
-    # the dataset root (e.g. "../../other_project/val/images").
-    try:
-        split_images.resolve().relative_to(root.resolve())
-    except ValueError:
-        return None  # traversal detected; signal fallback
-
-    parts = split_images.parts
-    is_dir = split_images.is_dir()
-    if is_dir and "images" in parts:
-        idx = parts.index("images")
-        split_labels = Path(*parts[:idx], "labels", *parts[idx + 1 :])
-        if split_labels.is_dir():
-            return split_images, split_labels
-    elif is_dir:
-        sub_images = split_images / "images"
-        sub_labels = split_images / "labels"
-        if sub_images.is_dir() and sub_labels.is_dir():
-            return sub_images, sub_labels
-    return None
+    return yaml_base / raw_path, base_notes
 
 
-def _resolve_split_from_yaml(root: Path, data_file: Path, split: str) -> tuple[Path, Path] | None:
-    """Try to resolve image and label dirs for ``split`` from ``data_file``.
+def _declared_split_images(root: Path, data_file: Path, split: str) -> tuple[Path | None, _ResolutionNotes]:
+    """Resolve the image directory a YAML declares for ``split``, ignoring labels.
 
-    Returns ``None`` when the YAML file is absent, declares no usable path for
-    the requested split, or the resolved path does not exist on disk.
+    Holds the ``path:`` base and containment rules that apply to any declared split. Format
+    detection needs the declared images on their own, so deriving the matching labels
+    directory is left to :func:`_parse_yaml_split_dirs`.
+
+    Raises:
+        OSError: File I/O failure reading ``data_file``.
+        ValueError: Unexpected value type inside the YAML mapping.
+        TypeError: Unexpected type inside the YAML mapping.
+        yaml.YAMLError: Malformed YAML content.
 
     Args:
         root: Dataset root directory.
@@ -709,28 +1175,126 @@ def _resolve_split_from_yaml(root: Path, data_file: Path, split: str) -> tuple[P
         split: One of ``"train"``, ``"val"``, or ``"test"``.
 
     Returns:
-        ``(images_dir, labels_dir)`` on success, or ``None`` to signal fallback.
+        ``(images_dir, notes)`` when the YAML declares a directory that exists inside *root*,
+        otherwise ``(None, notes)``.
+    """
+    split_images, base_notes = _declared_split_path(root, data_file, split)
+    if split_images is None:
+        return None, ()
+    # Path traversal guard: reject yaml-declared paths that escape
+    # the dataset root (e.g. "../../other_project/val/images").
+    if not _within_root(split_images, root):
+        # Rejecting a declaration silently used to leave the caller reporting a missing data
+        # file, so each refusal names the key and the path it resolved to.
+        return None, base_notes + (
+            (
+                logging.DEBUG,
+                f"YOLO split {split!r} declared at {split_images} resolves outside the dataset root "
+                f"{root} — ignoring the declaration.",
+            ),
+        )
+    if not split_images.is_dir():
+        return None, base_notes + (
+            (
+                logging.DEBUG,
+                f"YOLO split {split!r} declared at {split_images} is not a directory — ignoring the declaration.",
+            ),
+        )
+    return split_images, base_notes
+
+
+def _parse_yaml_split_dirs(
+    root: Path, data_file: Path, split: str
+) -> tuple[tuple[Path, Path] | None, _ResolutionNotes]:
+    """Parse ``data_file`` and resolve image *and* label dirs for ``split``.
+
+    Resolves without logging: a rejected declaration is reported through the returned
+    notes so the caller decides whether it is worth a message.
+
+    Raises:
+        OSError: File I/O failure reading ``data_file``.
+        ValueError: Unexpected value type inside the YAML mapping.
+        TypeError: Unexpected type inside the YAML mapping.
+        yaml.YAMLError: Malformed YAML content.
+
+    Args:
+        root: Dataset root directory.
+        data_file: Path to ``data.yaml`` or ``data.yml``.
+        split: One of ``"train"``, ``"val"``, or ``"test"``.
+
+    Returns:
+        ``((images_dir, labels_dir), notes)`` on success, or ``(None, notes)`` when the YAML
+        declares no usable path for the split, the declared path is missing on disk, a path
+        traversal is detected, or no labels directory can be derived.
+    """
+    split_images, base_notes = _declared_split_images(root, data_file, split)
+    if split_images is None:
+        return None, base_notes
+
+    parts = split_images.parts
+    if "images" in parts:
+        # Scan ``images`` segments right to left, as Ultralytics does: an earlier one can
+        # belong to a parent of the root, and the rightmost segment with an existing
+        # ``labels`` sibling is the correct swap target, not merely the last one in the path.
+        for idx in (i for i in range(len(parts) - 1, -1, -1) if parts[i] == "images"):
+            split_labels = Path(*parts[:idx], "labels", *parts[idx + 1 :])
+            # Path traversal guard mirroring the split_images check above: a crafted parts
+            # sequence could otherwise swap a component that lands outside root.
+            if not _within_root(split_labels, root):
+                continue  # traversal detected or unresolvable; skip this candidate
+            if split_labels.is_dir():
+                return (split_images, split_labels), base_notes
+    sub_images = split_images / "images"
+    sub_labels = split_images / "labels"
+    if sub_images.is_dir() and sub_labels.is_dir():
+        return (sub_images, sub_labels), base_notes
+    return None, base_notes + (
+        (
+            logging.WARNING,
+            f"YOLO split {split!r} declared at {split_images} exists but its labels directory "
+            f"could not be derived — falling back to the Roboflow directory convention.",
+        ),
+    )
+
+
+def _resolve_split_from_yaml(
+    root: Path, data_file: Path, split: str
+) -> tuple[tuple[Path, Path] | None, _ResolutionNotes]:
+    """Try to resolve image and label dirs for ``split`` from ``data_file``.
+
+    Turns every failure mode of :func:`_parse_yaml_split_dirs` into a fallback plus notes,
+    so no caller has to handle a YAML problem and none of them logs twice.
+
+    Args:
+        root: Dataset root directory.
+        data_file: Path to ``data.yaml`` or ``data.yml``.
+        split: One of ``"train"``, ``"val"``, or ``"test"``.
+
+    Returns:
+        ``((images_dir, labels_dir), notes)`` on success, or ``(None, notes)`` when the YAML
+        file is absent, declares no usable path for the split, is unreadable, or is malformed.
     """
     if not data_file.exists():
-        return None
+        return None, ()
     try:
         return _parse_yaml_split_dirs(root, data_file, split)
     except OSError:
-        pass
+        return None, ()
     except (ValueError, TypeError) as exc:
-        logger.warning(
-            "Could not resolve YAML split path for %r in %s: %s — falling back to Roboflow directory convention.",
-            split,
-            data_file,
-            exc,
+        return None, (
+            (
+                logging.WARNING,
+                f"Could not resolve YAML split path for {split!r} in {data_file}: {exc} — "
+                f"falling back to Roboflow directory convention.",
+            ),
         )
     except yaml.YAMLError as exc:
-        logger.warning(
-            "Failed to parse YAML file %s: %s — falling back to Roboflow directory convention.",
-            data_file,
-            exc,
+        return None, (
+            (
+                logging.WARNING,
+                f"Failed to parse YAML file {data_file}: {exc} — falling back to Roboflow directory convention.",
+            ),
         )
-    return None
 
 
 def _resolve_yolo_split_dirs(root: Path, data_file: Path, split: str) -> tuple[Path, Path]:
@@ -746,11 +1310,12 @@ def _resolve_yolo_split_dirs(root: Path, data_file: Path, split: str) -> tuple[P
     ``"val"`` key and, if absent, retries with a ``"valid"`` key before falling
     back to the filesystem convention.
 
-    Labels are derived from the resolved images path by replacing the
-    ``"images"`` segment with ``"labels"`` anywhere in the path, mirroring the
-    Ultralytics ``img2label_paths`` convention.  This handles both
-    trailing-images (``val/images``) and intermediate-images
-    (``images/val2017``) layouts.
+    Labels are derived from the resolved images path by scanning its
+    ``"images"`` segments right to left and swapping the rightmost one whose
+    sibling ``"labels"`` directory exists, mirroring the Ultralytics
+    ``img2label_paths`` convention.  This handles both trailing-images
+    (``val/images``) and intermediate-images (``images/val2017``) layouts,
+    including a dataset root nested under an ancestor also named ``images``.
 
     Args:
         root: Dataset root directory.
@@ -760,20 +1325,52 @@ def _resolve_yolo_split_dirs(root: Path, data_file: Path, split: str) -> tuple[P
     Returns:
         ``(images_dir, labels_dir)`` as resolved :class:`~pathlib.Path` objects.
     """
+    return _resolve_yolo_split_dirs_with_notes(root, data_file, split)[0]
+
+
+def _resolve_yolo_split_dirs_with_notes(
+    root: Path, data_file: Path, split: str
+) -> tuple[tuple[Path, Path], _ResolutionNotes]:
+    """Resolve a split as :func:`_resolve_yolo_split_dirs` does, keeping the fallback notes.
+
+    Args:
+        root: Dataset root directory.
+        data_file: Path to ``data.yaml`` or ``data.yml``.
+        split: One of ``"train"``, ``"val"``, or ``"test"``.
+
+    Returns:
+        ``((images_dir, labels_dir), notes)``, where *notes* explains any fallback the caller
+        may want to report. A caller that only needs the directories uses
+        :func:`_resolve_yolo_split_dirs` instead.
+
+    Raises:
+        ValueError: If a declared ``test`` split cannot be resolved, unless its path resolves outside the dataset root.
+    """
     if split == "test" and data_file.exists():
         try:
-            declared_test_path = _load_yaml_mapping(data_file).get("test")
+            declared_test_path = _load_yaml_mapping(data_file, check_names=False).get("test")
         except (OSError, ValueError, TypeError, yaml.YAMLError):
             declared_test_path = None
         if declared_test_path is not None:
-            result = _resolve_split_from_yaml(root, data_file, split)
-            if result is None:
+            result, notes = _resolve_split_from_yaml(root, data_file, split)
+            if result is not None:
+                return result, notes
+            try:
+                declared_test_images, _ = _declared_split_path(root, data_file, split)
+                if declared_test_images is None:
+                    raise ValueError("No declared test path")
+                resolved_test_images = declared_test_images.resolve()
+                resolved_root = root.resolve()
+            except (OSError, RuntimeError, ValueError, TypeError, yaml.YAMLError) as exc:
+                raise ValueError(f"YOLO test split declared in {data_file} could not be resolved") from exc
+            # A declaration outside the root is ignored for every split, so it leaves the test split to the
+            # directory convention as well. Roboflow exports declare ``test: ../test/images``.
+            if resolved_test_images.is_relative_to(resolved_root):
                 raise ValueError(f"YOLO test split declared in {data_file} could not be resolved")
-            return result
 
-    result = _resolve_split_from_yaml(root, data_file, split)
+    result, notes = _resolve_split_from_yaml(root, data_file, split)
     if result is not None:
-        return result
+        return result, notes
 
     roboflow_map = {"train": "train", "val": "valid", "test": "test"}
     mapped = roboflow_map.get(split, split)
@@ -785,9 +1382,9 @@ def _resolve_yolo_split_dirs(root: Path, data_file: Path, split: str) -> tuple[P
             candidate = root / alt / "images"
             candidate_labels = root / alt / "labels"
             if candidate.is_dir() and candidate_labels.is_dir():
-                return candidate, candidate_labels
+                return (candidate, candidate_labels), notes
 
-    return img_dir, lb_dir
+    return (img_dir, lb_dir), notes
 
 
 def _validate_yolo_test_split(images_dir: Path, labels_dir: Path) -> None:
@@ -935,7 +1532,9 @@ class YoloDetection(VisionDataset):  # type: ignore[misc]  # torchvision ships n
 
     Images without a matching ``.txt`` label file are treated as *background* images and produce empty detections.  This
     ensures that datasets containing a mix of annotated and unannotated images are handled correctly in both single-GPU
-    and multi-GPU training.
+    and multi-GPU training. If multiple readable images share a nonempty label file, the loader keeps each image's
+    annotations and logs one warning per shared file in the split. Without a file identity it compares filenames
+    instead, so aliases with different names may go undetected.
 
     This class provides a VisionDataset interface compatible with RF-DETR training, matching the API of CocoDetection.
 
@@ -948,6 +1547,26 @@ class YoloDetection(VisionDataset):  # type: ignore[misc]  # torchvision ships n
             When True polygons are parsed and rasterized on demand; when False only bounding-box coordinates are stored.
         include_keypoints: Whether to load Ultralytics YOLO pose keypoints.
         num_keypoints_per_class: Optional keypoint schema used by RF-DETR.
+        num_channels: Input channel count of the model the dataset feeds (``ModelConfig.num_channels``).  ``3`` (the
+            default) loads RGB, ``1`` grayscale and ``4`` RGBA, for which every image must store a fourth channel.
+        skip_unreadable: If ``True``, a failed image read is retried (while the dataset is built, only until the pauses
+            of all header retries reach a fixed total budget, after which each remaining header is read once), and an
+            image that stays unreadable is replaced
+            by the next readable sample, image and labels together, with an error naming the file logged (see
+            :func:`~rfdetr.datasets.io_utils.read_image_or_substitute`).  The same applies while the dataset is built:
+            an image whose header stays unreadable is kept at its index, to be substituted when requested, instead of
+            raising from the constructor.  That sample stays substituted for the rest of the run, even if its file is
+            repaired, because its labels were not kept; one warning at the end of the build counts such samples.  The
+            constructor still raises ``RuntimeError`` when more than 10 headers in a row are unreadable, counting on
+            from the last image to the first, or every header of a dataset with fewer images, since the dataset or its
+            filesystem is then broken.  Meant for training splits only: a substituted sample is a duplicate, which
+            would distort evaluation.  ``False`` (the default) raises on the first failed read, with an error type that
+            depends on when the image fails.  A header that cannot be read while the dataset is built raises Pillow's
+            own error from the constructor, not wrapped: an ``OSError`` such as ``FileNotFoundError`` or
+            ``PIL.UnidentifiedImageError`` for a missing or unidentifiable file, or a ``ValueError`` or
+            ``SyntaxError`` for some corrupt headers, such as a PNG ``pHYs`` chunk shorter than its 9 bytes.  An image
+            whose header reads but whose pixels do not raises ``ValueError("Could not read image from path: ...")``,
+            chained to the decoder's error, when its sample is requested.
     """
 
     def __init__(
@@ -959,11 +1578,15 @@ class YoloDetection(VisionDataset):  # type: ignore[misc]  # torchvision ships n
         include_masks: bool = False,
         include_keypoints: bool = False,
         num_keypoints_per_class: list[int] | None = None,
+        num_channels: int = 3,
+        skip_unreadable: bool = False,
     ):
         if include_masks and include_keypoints:
             raise ValueError("YOLO segmentation masks and keypoints cannot be loaded at the same time.")
+        image_mode(num_channels)  # refuse a channel count image files cannot supply before reading labels
         super().__init__(img_folder)
         self._transforms = transforms
+        self._skip_unreadable = skip_unreadable
         self.include_masks = include_masks
         self.include_keypoints = include_keypoints
         self.keypoint_schema: YoloKeypointSchema | None
@@ -971,7 +1594,7 @@ class YoloDetection(VisionDataset):  # type: ignore[misc]  # torchvision ships n
             try:
                 self.keypoint_schema = infer_yolo_keypoint_schema(data_file)
             except (FileNotFoundError, ValueError, OSError) as exc:
-                raise ValueError(f"YOLO keypoint training requires kpt_shape metadata in {data_file!r}.") from exc
+                raise ValueError(f"Invalid YOLO pose data file {data_file!r}: {exc}") from exc
         else:
             self.keypoint_schema = None
         self.num_keypoints = max(num_keypoints_per_class or [], default=0)
@@ -990,12 +1613,14 @@ class YoloDetection(VisionDataset):  # type: ignore[misc]  # torchvision ships n
                 lb_folder,
                 data_file,
                 self.keypoint_schema,
+                skip_unreadable,
             )
         elif include_masks:
-            self.sv_dataset = _build_lazy_yolo_segmentation_dataset(img_folder, lb_folder, data_file)
+            self.sv_dataset = _build_lazy_yolo_segmentation_dataset(img_folder, lb_folder, data_file, skip_unreadable)
         else:
-            self.sv_dataset = _build_lazy_yolo_detection_dataset(img_folder, lb_folder, data_file)
+            self.sv_dataset = _build_lazy_yolo_detection_dataset(img_folder, lb_folder, data_file, skip_unreadable)
 
+        self.sv_dataset.num_channels = num_channels
         self.classes = self.sv_dataset.classes
         self.ids = list(range(len(self.sv_dataset)))
 
@@ -1006,8 +1631,18 @@ class YoloDetection(VisionDataset):  # type: ignore[misc]  # torchvision ships n
         return len(self.sv_dataset)
 
     def __getitem__(self, idx: int) -> tuple[Image.Image | torch.Tensor, dict[str, Any] | None]:
+        if self._skip_unreadable:
+            # Only the image read is retried and substituted; label and transform errors below still raise.
+            idx, rgb_image = read_image_or_substitute(
+                self.sv_dataset.read_image,
+                idx,
+                len(self.sv_dataset),
+                lambda index: self.sv_dataset.get_image_info(index).image_path,
+            )
+            detections = self.sv_dataset.get_image_info(idx).to_detections()
+        else:
+            image_path, rgb_image, detections = self.sv_dataset[idx]
         image_id = self.ids[idx]
-        image_path, rgb_image, detections = self.sv_dataset[idx]
 
         img = Image.fromarray(rgb_image)
 
@@ -1022,7 +1657,7 @@ class YoloDetection(VisionDataset):  # type: ignore[misc]  # torchvision ships n
         return prepared_image, prepared_target
 
 
-def build_roboflow_from_yolo(image_set: str, args: Any, resolution: int) -> YoloDetection:
+def build_roboflow_from_yolo(image_set: str, args: Any, resolution: int | tuple[int, int]) -> YoloDetection:
     """Build a YOLO-format dataset from Roboflow or Ultralytics directory layouts.
 
     Supports both Roboflow (``train/valid/test``) and Ultralytics (``train/val/test``,
@@ -1033,33 +1668,49 @@ def build_roboflow_from_yolo(image_set: str, args: Any, resolution: int) -> Yolo
         image_set: Dataset split to load. One of ``"train"``, ``"val"``, or
             ``"test"``.
         args: Argument namespace. The following attributes are consumed:
-            ``dataset_dir``, ``square_resize_div_64``, ``aug_config``, ``scale_jitter``, ``segmentation_head``,
-            ``multi_scale``, ``expanded_scales``, ``do_random_resize_via_padding``, ``patch_size``, ``num_windows``.
-            ``aug_config`` is forwarded to the transform builder; when ``None`` the builder uses torchvision-native
-            defaults. ``scale_jitter`` independently controls the resize-crop branch (Option B) and defaults to
-            ``True`` when absent.
-        resolution: Target square resolution in pixels.
+            ``dataset_dir``, ``square_resize_div_64``, ``segmentation_head``,
+            ``multi_scale``, ``expanded_scales``,
+            ``patch_size``, and ``num_windows`` are required. ``aug_config``,
+            ``scale_jitter``, keypoint fields, and ``augmentation_backend`` are
+            optional and retain documented safe defaults.
+        resolution: Target resolution in pixels: a side length, or ``(height, width)``.
 
     Returns:
         A :class:`YoloDetection` dataset instance ready for use with a DataLoader.
+
+    Raises:
+        AttributeError: If a required dataset or transform option is absent.
+        FileNotFoundError: If the configured dataset root does not exist.
+        ValueError: If keypoint training lacks a valid keypoint schema.
     """
     root = Path(args.dataset_dir)
     if not root.exists():
         raise FileNotFoundError(f"YOLO dataset root not found: {root}")
 
     # Prefer data.yaml; fall back to data.yml if present; default to data.yaml for error reporting
-    data_file = next((root / f for f in REQUIRED_YOLO_YAML_FILES if (root / f).exists()), root / "data.yaml")
+    data_file = find_yolo_data_file(root, default=root / "data.yaml")
+    assert data_file is not None
     split_key = image_set.split("_")[0]
-    img_folder, lb_folder = _resolve_yolo_split_dirs(root, data_file, split_key)
+    (img_folder, lb_folder), resolution_notes = _resolve_yolo_split_dirs_with_notes(root, data_file, split_key)
+    # The builder is the only caller that acts on the resolved directories, so it reports the
+    # fallbacks; the detection and validity gates resolve the same split without repeating them.
+    for note_level, note_message in resolution_notes:
+        logger.log(note_level, note_message)
+    for split_dir in (img_folder, lb_folder):
+        # Containment applies wherever the directory came from, including the Roboflow
+        # convention: reaching outside the root through a symlinked split is refused here
+        # rather than silently read, matching what the gates already report.
+        if split_dir.is_dir() and not _within_root(split_dir, root):
+            raise ValueError(f"YOLO split directory resolves outside the dataset root {root}: {split_dir}")
     if split_key == "test":
         _validate_yolo_test_split(img_folder, lb_folder)
-    square_resize_div_64 = getattr(args, "square_resize_div_64", False)
-    include_masks = getattr(args, "segmentation_head", False)
-    multi_scale = getattr(args, "multi_scale", False)
-    expanded_scales = getattr(args, "expanded_scales", False)
-    do_random_resize_via_padding = getattr(args, "do_random_resize_via_padding", False)
-    patch_size = getattr(args, "patch_size", 16)
-    num_windows = getattr(args, "num_windows", 4)
+    # Model-dependent pipeline options are mandatory for direct builder calls.
+    square_resize_div_64 = args.square_resize_div_64
+    include_masks = args.segmentation_head
+    multi_scale = MultiScale.from_value(args.multi_scale)
+    expanded_scales = args.expanded_scales
+    patch_size = args.patch_size
+    num_windows = args.num_windows
     aug_config = getattr(args, "aug_config", None)
     scale_jitter = getattr(args, "scale_jitter", True)
     include_keypoints = getattr(args, "use_grouppose_keypoints", False)
@@ -1070,14 +1721,13 @@ def build_roboflow_from_yolo(image_set: str, args: Any, resolution: int) -> Yolo
     canvas_shapes = getattr(args, "canvas_shapes", None)
     if canvas_shapes:
         require_canvas_backend(image_set, resolved_augmentation_backend)
+    skip_unreadable = image_set == "train" and bool(getattr(args, "skip_unreadable_images", False))
 
     if include_keypoints:
         try:
             infer_yolo_keypoint_schema(data_file)
         except (FileNotFoundError, ValueError, OSError) as exc:
-            raise ValueError(
-                "YOLO keypoint training requires an Ultralytics pose data.yaml/data.yml with valid kpt_shape metadata."
-            ) from exc
+            raise ValueError(f"Invalid YOLO pose data file {data_file!r}: {exc}") from exc
 
     if canvas_shapes:
         dataset = YoloDetection(
@@ -1103,19 +1753,22 @@ def build_roboflow_from_yolo(image_set: str, args: Any, resolution: int) -> Yolo
             transforms=make_coco_transforms_square_div_64(
                 image_set,
                 resolution,
-                multi_scale=multi_scale,
+                multi_scale=multi_scale is not MultiScale.OFF,
                 expanded_scales=expanded_scales,
-                skip_random_resize=not do_random_resize_via_padding,
+                skip_random_resize=multi_scale is not MultiScale.PER_SAMPLE,
                 patch_size=patch_size,
                 num_windows=num_windows,
                 aug_config=aug_config,
                 scale_jitter=scale_jitter,
                 gpu_postprocess=gpu_postprocess,
+                uint8_transfer=getattr(args, "uint8_transfer", False),
                 keypoint_flip_pairs=keypoint_flip_pairs,
             ),
             include_masks=include_masks,
             include_keypoints=include_keypoints,
             num_keypoints_per_class=num_keypoints_per_class,
+            num_channels=getattr(args, "num_channels", 3),
+            skip_unreadable=skip_unreadable,
         )
     else:
         dataset = YoloDetection(
@@ -1125,18 +1778,21 @@ def build_roboflow_from_yolo(image_set: str, args: Any, resolution: int) -> Yolo
             transforms=make_coco_transforms(
                 image_set,
                 resolution,
-                multi_scale=multi_scale,
+                multi_scale=multi_scale is not MultiScale.OFF,
                 expanded_scales=expanded_scales,
-                skip_random_resize=not do_random_resize_via_padding,
+                skip_random_resize=multi_scale is not MultiScale.PER_SAMPLE,
                 patch_size=patch_size,
                 num_windows=num_windows,
                 aug_config=aug_config,
                 scale_jitter=scale_jitter,
                 gpu_postprocess=gpu_postprocess,
+                uint8_transfer=getattr(args, "uint8_transfer", False),
                 keypoint_flip_pairs=keypoint_flip_pairs,
             ),
             include_masks=include_masks,
             include_keypoints=include_keypoints,
             num_keypoints_per_class=num_keypoints_per_class,
+            num_channels=getattr(args, "num_channels", 3),
+            skip_unreadable=skip_unreadable,
         )
     return dataset

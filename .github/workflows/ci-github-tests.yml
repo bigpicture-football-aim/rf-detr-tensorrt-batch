@@ -1,0 +1,52 @@
+# Test the helper scripts under .github/scripts and the workflow-facing behavior they back.
+#
+# These scripts are not part of the rfdetr package, so the CPU/GPU suites never see them:
+# `ci-tests-cpu.yml` runs `pytest src/ tests/`. Their tests live next to them in
+# .github/_tests instead, and this job runs both those tests and the doctests in the
+# scripts themselves (`--doctest-plus` from pyproject.toml collects them).
+#
+# Only the pytest stack is installed - the scripts import nothing beyond the standard
+# library, so pulling in torch for them would cost minutes and prove nothing.
+
+name: Test GitHub Scripts
+
+on:
+  push:
+    branches: ["main", "release/*", "develop"]
+  pull_request:
+    branches: ["main", "release/*", "develop"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: github-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-scripts:
+    name: Test GitHub Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 📥 Checkout the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 🐍 Install uv and set Python version
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.9.26"
+          python-version: "3.11"
+          activate-environment: true
+
+      - name: 🚀 Install Packages
+        timeout-minutes: 5
+        run: uv pip install --group tests
+
+      - name: 🧪 Run script tests and doctests
+        run: uv run --no-sync pytest .github/_tests .github/scripts -n 1 --timeout=120

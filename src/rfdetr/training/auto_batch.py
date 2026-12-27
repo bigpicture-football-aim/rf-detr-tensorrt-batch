@@ -6,16 +6,17 @@
 """Auto-batch probing: find a safe micro-batch size before training.
 
 Probe assumptions (worst-case so training does not OOM):
-- Resolution: When multi_scale is True we use the maximum of the multi-scale
-  augmentation scales (same as compute_multi_scale_scales). Otherwise we use model resolution. This ensures the step
-  uses the max resolution seen in training. With canvas_shapes the probe uses the largest-area (height, width) over
-  all canvases and their multi-scale shapes.
+- Resolution: Use the model resolution or the largest multi-scale size for fixed-shape resizing. For aspect-preserving
+  resizing, use the largest padded batch unless a later per-batch resize can produce a larger area. With canvas_shapes
+  the probe uses the largest-area (height, width) over all canvases and their multi-scale shapes.
 - Targets: Memory grows with number of targets per image. We use
   auto_batch_max_targets_per_image (config) to synthesize that many targets per image so the probe reflects worst-case
-  matcher and loss memory.
+  matcher and loss memory. Keypoint models get fully visible keypoints on every target, in the criterion's schema.
 - EMA: When use_ema is True, an EMA copy of the model is kept in memory. We
   apply auto_batch_ema_headroom (e.g. 0.7) to the probed batch size so the effective safe batch leaves room for the EMA
   model.
+- Device: the probe measures the GPU the process trains on, the entry of the run's devices at the process's local rank
+  (see _auto_batch_probe_device), with the model moved there for the probe and back afterwards.
 - Optimizer state: AdamW allocates exp_avg/exp_avg_sq lazily, on its first
   step() rather than at construction, each the same size as the trainable parameters -- so the combined state is 2x
   that size, 3x with amsgrad. The probe runs a shadow AdamW step (see _build_shadow_optimizer) so that memory is part
@@ -25,20 +26,36 @@ Probe assumptions (worst-case so training does not OOM):
 
 from __future__ import annotations
 
+import copy
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, cast
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
+import torch.distributed as dist
+from pytorch_lightning import Callback, LightningModule, Trainer
 
-from rfdetr.config import ModelConfig, TrainConfig
+from rfdetr._config_resolve import (
+    _cuda_bf16_supported_on_devices,
+    _cuda_native_bf16_on_devices,
+    _cuda_training_device_indices,
+)
+from rfdetr.config import ModelConfig, MultiScale, TrainConfig, _resolve_amp_dtype
+from rfdetr.datasets._coco_transforms import _COCO_MAX_SIZE, compute_multi_scale_scales
 from rfdetr.datasets.canvas import compute_multi_scale_shapes, validate_canvas_config
-from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.models import build_criterion_from_config
-from rfdetr.training.module_model import _is_builtin_fused_adamw
+from rfdetr.training._optimizer_factory import _is_builtin_fused_adamw
 from rfdetr.training.throughput import CudaMemoryReporter, MemoryReporter, module_state_bytes
+from rfdetr.training.trainer import _accelerator_resolves_to_xla
+from rfdetr.utilities.distributed import _launcher_local_rank
 from rfdetr.utilities.logger import get_logger
-from rfdetr.utilities.tensors import NestedTensor
+from rfdetr.utilities.shapes import as_pair
+from rfdetr.utilities.tensors import NestedTensor, _round_up_to_multiple
+
+if TYPE_CHECKING:
+    from rfdetr.training.module_model import RFDETRModelModule
 
 logger = get_logger()
 
@@ -122,24 +139,56 @@ def _make_synthetic_batch(
     segmentation_head: bool = False,
     max_targets_per_image: int = 1,
     num_channels: int = 3,
+    num_keypoints_per_class: Sequence[int] | None = None,
 ) -> tuple[NestedTensor, list[dict[str, torch.Tensor]]]:
     """Build a minimal (samples, targets) batch for probing.
 
-    Uses max_targets_per_image targets per image so memory reflects worst-case matcher and loss. When segmentation_head
-    is True, each target dict includes "masks" of shape (max_targets_per_image, resolution, resolution).
+    Uses max_targets_per_image targets per image so memory reflects worst-case matcher and loss.
+
+    Args:
+        micro_batch_size: Number of images in the batch.
+        resolution: Image size in pixels: a side length (square) or a ``(height, width)`` pair.
+        device: Device the batch is allocated on.
+        num_classes: Number of classes; picks the synthetic label when there is no keypoint schema.
+        segmentation_head: If True, each target includes "masks" of shape (max_targets_per_image, height, width).
+        max_targets_per_image: Number of synthetic targets per image.
+        num_channels: Number of image channels.
+        num_keypoints_per_class: The criterion's keypoint schema, or ``None`` for a model without keypoints. When
+            given, each target includes "keypoints" of shape (max_targets_per_image, max(num_keypoints_per_class), 3),
+            padded to the largest class the way the datasets pad them, and every target is labelled with the first
+            class that has that many keypoints, all of them visible: slot 0 of ``[17]``, slot 1 of the
+            background-first ``[0, 17]``.
+
+    Returns:
+        The random images as a ``NestedTensor`` and one target dict per image.
+
+    Examples:
+        >>> _, targets = _make_synthetic_batch(1, 32, torch.device("cpu"), 1, num_keypoints_per_class=[0, 17])
+        >>> targets[0]["labels"].tolist(), tuple(targets[0]["keypoints"].shape)
+        ([1], (1, 17, 3))
     """
-    height, width = (resolution, resolution) if isinstance(resolution, int) else resolution
+    height, width = as_pair(resolution)
     tensors = torch.randn(micro_batch_size, num_channels, height, width, device=device)
     mask = torch.zeros(micro_batch_size, height, width, dtype=torch.bool, device=device)
     samples = NestedTensor(tensors, mask)
 
     max_label = max(0, num_classes - 1)
+    label = min(1, max_label)
     n = max(1, max_targets_per_image)
+    keypoints: torch.Tensor | None = None
+    if num_keypoints_per_class:
+        # The keypoint loss only scores the keypoints of the target's own class, and a class with none (the
+        # background slot of [0, 17]) would leave it with nothing to measure.
+        max_keypoints = max(num_keypoints_per_class)
+        label = list(num_keypoints_per_class).index(max_keypoints)
+        # Normalized x, y inside the synthetic box below, visibility 2 (labelled and visible).
+        coords = torch.linspace(0.45, 0.55, max_keypoints, device=device)
+        keypoints = torch.stack([coords, coords, torch.full_like(coords, 2.0)], dim=-1).expand(n, max_keypoints, 3)
     targets: list[dict[str, torch.Tensor]] = []
     for idx in range(micro_batch_size):
         # Replicate one box/label n times so matcher and loss see n targets per image.
         boxes = torch.tensor([[0.5, 0.5, 0.2, 0.2]], dtype=torch.float32, device=device).expand(n, 4)
-        labels = torch.tensor([min(1, max_label)], dtype=torch.int64, device=device).expand(n)
+        labels = torch.tensor([label], dtype=torch.int64, device=device).expand(n)
         iscrowd = torch.zeros(n, dtype=torch.int64, device=device)
         area = torch.full((n,), 0.04, dtype=torch.float32, device=device)
         t: dict[str, torch.Tensor] = {
@@ -153,6 +202,8 @@ def _make_synthetic_batch(
         }
         if segmentation_head:
             t["masks"] = torch.zeros(n, height, width, dtype=torch.bool, device=device)
+        if keypoints is not None:
+            t["keypoints"] = keypoints
         targets.append(t)
     return samples, targets
 
@@ -160,10 +211,10 @@ def _make_synthetic_batch(
 def _is_adamw_shaped(optimizer_cfg: object) -> bool:
     """Return whether a configured optimizer allocates the same per-parameter state as ``torch.optim.AdamW``.
 
-    Deliberately broader than ``module_model._is_builtin_fused_adamw``, which answers a different question (does this
-    config select RF-DETR's managed fused-kernel path?) and must stay narrow. For a memory estimate the only thing that
-    matters is whether the real optimizer keeps ``exp_avg``/``exp_avg_sq`` per parameter, which a dotted path importing
-    ``torch.optim.AdamW`` does just as much as the built-in ``"adamw"`` short name.
+    Deliberately broader than ``_optimizer_factory._is_builtin_fused_adamw``, which answers a different question (does
+    this config select RF-DETR's managed fused-kernel path?) and must stay narrow. For a memory estimate the only
+    thing that matters is whether the real optimizer keeps ``exp_avg``/``exp_avg_sq`` per parameter, which a dotted
+    path importing ``torch.optim.AdamW`` does just as much as the built-in ``"adamw"`` short name.
 
     Args:
         optimizer_cfg: The ``TrainConfig.optimizer`` value; a callable's state layout is unknowable here, so it
@@ -213,7 +264,7 @@ def _build_shadow_optimizer(
     parameters that real training never holds. On the non-fused path (amp off, fp16, or
     ``fused_optimizer=False``) there is a second, transient divergence: the shadow optimizer steps a
     single parameter group, so ``_foreach_sqrt`` builds one whole-model-sized temporary, where real
-    training's per-layer-group parameter dicts (``get_param_dict``, ``module_model.py``) keep that
+    training's per-layer-group parameter dicts (``get_param_dict``, ``_module_optim.py``) keep that
     temporary per-group. Both make the probe stricter than the run it sizes rather than more
     permissive, and the transient one does not arise at all whenever the probe runs fused -- the
     common bf16-on-CUDA default.
@@ -228,9 +279,9 @@ def _build_shadow_optimizer(
             kwargs are AdamW-specific and would raise for a different optimizer class. Keys given here override
             ``lr``/``weight_decay``/``fused`` below: on the dotted-path config (``"torch.optim.AdamW"``)
             ``configure_optimizers`` builds the real optimizer from this dict alone, injecting no lr or
-            weight_decay of its own (``module_model.py``), so this dict is where that run's real values live.
+            weight_decay of its own (``_module_optim.py``), so this dict is where that run's real values live.
         fused: Whether to build a fused AdamW, matching ``RFDETRModelModule._use_fused_optimizer`` for the real
-            optimizer (``module_model.py``). The fused and foreach/single-tensor implementations differ in
+            optimizer (``_module_optim.py``). The fused and foreach/single-tensor implementations differ in
             step-time temporary memory, so leaving this unset (``None``, torch's own default selection) can
             make the probe's memory profile diverge from the real optimizer's -- in either direction.
 
@@ -294,11 +345,12 @@ def _probe_step(
 
     Args:
         model: The model to probe; already in train mode, and left untouched apart from its gradients.
-        criterion: The loss criterion (must match model output and target format).
+        criterion: The loss criterion (must match model output and target format). When it runs the "keypoints"
+            loss, the synthetic targets carry keypoints in its ``num_keypoints_per_class`` schema.
         micro_batch_size: Per-device batch size to attempt in this single step.
-        resolution: Input spatial size for the synthetic images: a square side or a ``(height, width)`` pair.
+        resolution: Input spatial size for the synthetic images: a side length (square) or ``(height, width)``.
         device: CUDA device the synthetic batch is allocated on.
-        num_classes: Number of classes, used to pick synthetic target labels.
+        num_classes: Number of classes; picks the synthetic label when the criterion has no keypoint schema.
         amp: Whether to run the forward under autocast.
         trainable_params: The model's ``requires_grad`` parameters, in the order ``shadow_params`` was built from --
             index i of one must correspond to index i of the other, which the aliasing loop asserts.
@@ -319,6 +371,11 @@ def _probe_step(
     try:
         model.zero_grad(set_to_none=True)
         criterion.zero_grad(set_to_none=True)
+        # Taken from the criterion rather than passed in: it is what reads target["keypoints"], so every caller of
+        # the probe builds keypoint targets in the schema the loss and matcher use.
+        keypoint_schema = None
+        if "keypoints" in getattr(criterion, "losses", ()):
+            keypoint_schema = getattr(criterion, "num_keypoints_per_class", None)
         samples, targets = _make_synthetic_batch(
             micro_batch_size=micro_batch_size,
             resolution=resolution,
@@ -327,6 +384,7 @@ def _probe_step(
             segmentation_head=segmentation_head,
             max_targets_per_image=max_targets_per_image,
             num_channels=num_channels,
+            num_keypoints_per_class=keypoint_schema,
         )
 
         autocast_kwargs: dict[str, Any] = {"device_type": "cuda", "enabled": amp}
@@ -334,7 +392,15 @@ def _probe_step(
             autocast_kwargs["dtype"] = autocast_dtype
         with torch.autocast(**autocast_kwargs):
             outputs = model(samples, targets)
-            loss_dict = cast("dict[str, torch.Tensor]", criterion(outputs, targets))
+            if getattr(criterion, "supports_loss_normalizer_override", False):
+                # Each rank searches independently; loss normalization must not synchronize probe steps.
+                groups = getattr(criterion, "group_detr", 1) if criterion.training else 1
+                if getattr(criterion, "sum_group_losses", False):
+                    groups = 1
+                local_boxes = max(1, sum(len(target["labels"]) for target in targets) * groups)
+                loss_dict = cast("dict[str, torch.Tensor]", criterion(outputs, targets, num_boxes=local_boxes))
+            else:
+                loss_dict = cast("dict[str, torch.Tensor]", criterion(outputs, targets))
             weight_dict = cast("dict[str, float]", criterion.weight_dict)
             weighted_losses = [loss_dict[name] * weight_dict[name] for name in loss_dict if name in weight_dict]
             if not weighted_losses:
@@ -423,9 +489,9 @@ def probe_max_micro_batch(
     Args:
         model: The model to probe (will be set to train mode).
         criterion: The loss criterion (must match model output and target format).
-        resolution: Input spatial size: a square side or a ``(height, width)`` pair.
+        resolution: Input spatial size: a side length (square) or ``(height, width)``.
         device: CUDA device to run on.
-        num_classes: Number of classes (for synthetic targets).
+        num_classes: Number of classes; picks the synthetic label when the criterion has no keypoint schema.
         amp: Whether to use autocast for the forward.
         segmentation_head: If True, synthetic targets include "masks" for loss_masks.
         max_targets_per_image: Number of synthetic targets per image (worst-case memory).
@@ -639,7 +705,7 @@ def probe_shape(model_config: ModelConfig, train_config: TrainConfig) -> int | t
     Square training returns the largest multi-scale side (or the model resolution). Canvas training returns the largest-
     area ``(height, width)`` over all canvases and, with multi-scale, all their multi-scale shapes.
     """
-    multi_scale = getattr(train_config, "multi_scale", False)
+    multi_scale = MultiScale.from_value(getattr(train_config, "multi_scale", False))
     do_random_resize = getattr(train_config, "do_random_resize_via_padding", False)
     expanded_scales = getattr(train_config, "expanded_scales", True)
     patch_size = getattr(model_config, "patch_size", 14)
@@ -647,17 +713,16 @@ def probe_shape(model_config: ModelConfig, train_config: TrainConfig) -> int | t
     canvases = getattr(train_config, "canvas_shapes", None)
     if canvases:
         shapes = [tuple(c) for c in canvases]
-        if multi_scale and not do_random_resize:
+        if multi_scale is not MultiScale.OFF and not do_random_resize:
             shapes += [
                 s
                 for c in canvases
                 for s in compute_multi_scale_shapes(tuple(c), expanded_scales, patch_size, num_windows)
             ]
         return max(shapes, key=lambda s: s[0] * s[1])
-    if multi_scale and not do_random_resize:
-        # Use max multi-scale resolution when multi_scale is True so probe reflects worst-case.
+    if multi_scale is not MultiScale.OFF and not do_random_resize:
         scales = compute_multi_scale_scales(model_config.resolution, expanded_scales, patch_size, num_windows)
-        return max(scales) if scales else model_config.resolution
+        return max(scales, key=lambda scale: math.prod(as_pair(scale))) if scales else model_config.resolution
     return model_config.resolution
 
 
@@ -754,12 +819,69 @@ def probe_eval_batch(
         torch.cuda.empty_cache()
 
 
+def _require_cuda_auto_batch(accelerator: str | None) -> None:
+    """Reject probing when Lightning will not use a CUDA device."""
+    if (
+        not torch.cuda.is_available()
+        or (accelerator or "auto").lower() not in ("auto", "gpu", "cuda")
+        or _accelerator_resolves_to_xla(accelerator or "auto")
+    ):
+        raise RuntimeError("batch_size='auto' requires a CUDA device for probing in v1.")
+
+
+def _auto_batch_probe_device(accelerator: str | None, devices: int | str | Sequence[int]) -> torch.device:
+    """Return the CUDA device this process trains on, which the ``batch_size="auto"`` probe has to measure.
+
+    Lightning trains each process on the entry of ``devices`` at the process's local rank, and makes that GPU the
+    current CUDA device only inside ``trainer.fit()``. The probe runs before that, while the current device is still
+    ``cuda:0`` in every process, so it reads the same entry the trainer will: ``RFDETR.train(device="cuda:1")``, which
+    forwards ``devices=[1]``, probes ``cuda:1``, and the process at local rank 1 of a ``devices=2`` run probes
+    ``cuda:1``.
+
+    Args:
+        accelerator: The Lightning ``accelerator`` value the run trains with; ``None`` reads as ``"auto"``.
+        devices: The Lightning ``devices`` value the run trains on.
+
+    Returns:
+        The CUDA device to probe. When ``devices`` names no visible GPU at this process's local rank, the current
+        device, as before; the trainer then rejects ``devices`` itself.
+
+    Raises:
+        RuntimeError: If CUDA is unavailable or the run trains on another accelerator, such as ``device="cpu"``.
+
+    Examples:
+        >>> from unittest.mock import patch
+        >>> with (
+        ...     patch("torch.cuda.is_available", return_value=True),
+        ...     patch("torch.cuda.device_count", return_value=2),
+        ...     patch.dict("os.environ", {}, clear=True),
+        ... ):
+        ...     _auto_batch_probe_device("gpu", [1]), _auto_batch_probe_device("auto", 1)
+        (device(type='cuda', index=1), device(type='cuda', index=0))
+        >>> with (
+        ...     patch("torch.cuda.is_available", return_value=True),
+        ...     patch("torch.cuda.device_count", return_value=2),
+        ...     patch.dict("os.environ", {"LOCAL_RANK": "1"}),
+        ... ):
+        ...     _auto_batch_probe_device("auto", 2)
+        device(type='cuda', index=1)
+    """
+    _require_cuda_auto_batch(accelerator)
+    indices = _cuda_training_device_indices(devices)
+    local_rank = _launcher_local_rank()
+    if local_rank < len(indices):
+        return torch.device("cuda", indices[local_rank])
+    return torch.device("cuda", torch.cuda.current_device())
+
+
 def resolve_auto_batch_config(
     model_context: Any,
     model_config: ModelConfig,
     train_config: TrainConfig,
     safety_margin: float = 0.9,
     max_micro_batch: int = 128,
+    devices: int | str | Sequence[int] | None = None,
+    probe_device: torch.device | None = None,
 ) -> AutoBatchResult:
     """Resolve batch_size='auto' into concrete batch_size and grad_accum_steps using a probe.
 
@@ -779,25 +901,63 @@ def resolve_auto_batch_config(
 
     Args:
         model_context: Object with .device and .model (e.g. RFDETR.model from get_model()).
-        model_config: Architecture config (resolution, num_classes, amp, segmentation_head).
-        train_config: Training config (auto_batch_target_effective); batch_size should be "auto".
+        model_config: Architecture config (resolution, num_classes, segmentation_head).
+        train_config: Training config (auto_batch_target_effective, amp_dtype); batch_size should be "auto".
         safety_margin: Fraction of max batch to use (passed to probe_max_micro_batch).
         max_micro_batch: Upper bound on batch size to try (passed to probe_max_micro_batch).
+        devices: The Lightning ``devices`` value the run trains on, as passed to ``build_trainer``; ``None`` uses
+            ``train_config.devices``. Both bf16 answers come from those GPUs, as the trainer picks its precision:
+            amp_dtype='auto' probes in bf16 only when every one of them has native bf16, and an explicit
+            amp_dtype='bf16' only when every one of them supports bf16 at all.
+        probe_device: The CUDA device to probe, which must hold ``model_context.model``; ``None`` uses
+            ``model_context.device``. ``RFDETR.train`` passes the GPU the process trains on, from
+            ``_auto_batch_probe_device``.
 
     Returns:
         AutoBatchResult with safe_micro_batch, recommended_grad_accum_steps, effective_batch_size, and device_name.
 
     Raises:
-        RuntimeError: If CUDA is not available or model_context.device is not CUDA.
+        RuntimeError: If CUDA is not available or the probed device is not CUDA.
     """
     validate_canvas_config(model_config, train_config)
-    device = model_context.device
+    device = model_context.device if probe_device is None else probe_device
     if not torch.cuda.is_available() or device.type != "cuda":
         raise RuntimeError("batch_size='auto' requires a CUDA device for probing in v1.")
 
-    probe_resolution = probe_shape(model_config, train_config)
+    patch_size = getattr(model_config, "patch_size", 14)
+    num_windows = getattr(model_config, "num_windows", 4)
+    multi_scale = MultiScale.from_value(getattr(train_config, "multi_scale", False))
+    if getattr(train_config, "canvas_shapes", None):
+        probe_resolution = probe_shape(model_config, train_config)
+    elif multi_scale is not MultiScale.OFF:
+        expanded_scales = getattr(train_config, "expanded_scales", True)
+        scales = compute_multi_scale_scales(
+            model_config.resolution,
+            expanded_scales,
+            patch_size,
+            num_windows,
+        )
+        # The worst case is the scale with the largest area, whether scales are side lengths or (height, width).
+        probe_resolution = (
+            max(scales, key=lambda scale: math.prod(as_pair(scale))) if scales else model_config.resolution
+        )
+    else:
+        probe_resolution = model_config.resolution
+
+    if not getattr(train_config, "square_resize_div_64", True):
+        # At any short-side scale, portrait and landscape images can reach the long-side cap on opposite axes.
+        # Collate rounds each maximum up to a full block. Only per-batch interpolation can exceed that area.
+        padded_side = _round_up_to_multiple(_COCO_MAX_SIZE, patch_size * num_windows)
+        if multi_scale is not MultiScale.PER_BATCH or math.prod(as_pair(probe_resolution)) <= padded_side**2:
+            probe_resolution = (padded_side, padded_side)
 
     max_targets_per_image = getattr(train_config, "auto_batch_max_targets_per_image", 100)
+    pad_targets_to = getattr(train_config, "pad_targets_to", None)
+    if pad_targets_to is not None:
+        # With fixed-size target padding the count is not a worst-case guess any more, it is exactly
+        # what every image will carry -- so probe that instead of the generic ceiling, which is both
+        # too pessimistic for a small pad size and too optimistic for one above the default.
+        max_targets_per_image = pad_targets_to
 
     optimizer_cfg = getattr(train_config, "optimizer", "adamw")
     # Whether the real optimizer's *state* is AdamW-shaped -- a broader question than which optimizer
@@ -806,7 +966,7 @@ def resolve_auto_batch_config(
     # never being eligible for the managed fused path.
     is_adamw_shaped = _is_adamw_shaped(optimizer_cfg)
     if is_adamw_shaped:
-        # Same kwargs configure_optimizers passes to the real AdamW (module_model.py); forwarding
+        # Same kwargs configure_optimizers passes to the real AdamW (_module_optim.py); forwarding
         # them here matters because some (e.g. amsgrad=True) add a third per-parameter state buffer
         # that the shadow optimizer would otherwise silently miss.
         shadow_optimizer_kwargs = getattr(train_config, "optimizer_kwargs", {})
@@ -823,18 +983,26 @@ def resolve_auto_batch_config(
     criterion, _ = build_criterion_from_config(model_config, train_config)
     criterion = criterion.to(device)
 
-    amp_enabled = bool(model_config.amp)
-    amp_dtype_str = getattr(train_config, "amp_dtype", "auto")
+    amp_dtype_str = _resolve_amp_dtype(model_config, train_config, warn_legacy=False)
+    amp_enabled = amp_dtype_str is not None
     if amp_enabled:
+        # Both bf16 branches below ask about the GPUs the run trains on, from the same devices value the trainer reads.
+        training_devices = getattr(train_config, "devices", 1) if devices is None else devices
         if amp_dtype_str == "fp16":
             probe_autocast_dtype: torch.dtype | None = torch.float16
+        elif amp_dtype_str == "bf16":
+            # Explicit bf16 is honoured even when those GPUs only emulate it (see trainer.py's _resolve_precision)
+            bf16_supported = _cuda_bf16_supported_on_devices(training_devices)
+            probe_autocast_dtype = torch.bfloat16 if bf16_supported else torch.float16
         else:
-            # "bf16" or "auto" — both use bf16 on capable hardware, fp16 as fallback
-            probe_autocast_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            # "auto" uses bf16 only when every GPU the run trains on has native bf16 (Ampere+), fp16 otherwise;
+            # the trainer decides the same way from the same devices value.
+            native_bf16 = _cuda_native_bf16_on_devices(training_devices)
+            probe_autocast_dtype = torch.bfloat16 if native_bf16 else torch.float16
     else:
         probe_autocast_dtype = None
 
-    # Mirrors RFDETRModelModule._use_fused_optimizer (module_model.py), which build_trainer's
+    # Mirrors RFDETRModelModule._use_fused_optimizer (_module_optim.py), which build_trainer's
     # real AdamW reads at construction time -- but that Lightning module doesn't exist yet at
     # probe time, so re-derive its two conditions instead of calling it directly: (1) the
     # built-in "adamw" path, which is _is_builtin_fused_adamw's own narrow question and stays on
@@ -842,8 +1010,8 @@ def resolve_auto_batch_config(
     # the managed fused kernel, so a dotted-path config must not be silently upgraded to fused --
     # and (2) the resolved precision is a bf16 variant, which for this function's CUDA-only
     # autocast resolution above is exactly the case where probe_autocast_dtype came out to
-    # torch.bfloat16 (see trainer.py's _resolve_precision: bf16-mixed iff CUDA + bf16-capable +
-    # amp_dtype in {"auto", "bf16"}, the same inputs probe_autocast_dtype was derived from).
+    # torch.bfloat16 (see trainer.py's _resolve_precision: bf16-mixed for amp_dtype "auto" on CUDA with native bf16,
+    # or for amp_dtype "bf16" on CUDA with any bf16 support; the same inputs probe_autocast_dtype was derived from).
     use_fused_optimizer = (
         _is_builtin_fused_adamw(optimizer_cfg)
         and bool(getattr(model_config, "fused_optimizer", True))
@@ -921,7 +1089,8 @@ def resolve_auto_batch_config(
     device_name = torch.cuda.get_device_name(device)
 
     logger.info(
-        "[auto-batch] device=%s world_size=%s segmentation=%s probe_resolution=%s max_targets_per_image=%s",
+        "[auto-batch] device=%s (%s) world_size=%s segmentation=%s probe_resolution=%s max_targets_per_image=%s",
+        device,
         device_name,
         world_size,
         model_config.segmentation_head,
@@ -976,3 +1145,67 @@ def resolve_auto_batch_config(
         eval_batch_size=eval_batch_size,
         attempts=tuple(probe_report.attempts),
     )
+
+
+class _DistributedAutoBatch(Callback):
+    """Resolve one training batch after Lightning initializes the DDP workers."""
+
+    def __init__(self, devices: Sequence[int] | None, class_names: list[str] | None) -> None:
+        self.devices = devices
+        self.class_names = class_names
+
+    def setup(self, trainer: Trainer, pl_module: LightningModule, stage: str) -> None:
+        """Probe locally and apply the smallest safe batch before loaders and optimizers are built."""
+        module = cast("RFDETRModelModule", pl_module)
+        config = module.train_config
+        if stage != "fit" or config.batch_size != "auto":
+            return
+
+        from rfdetr.detr._training import _save_dataset_grids, _save_training_config
+
+        device = trainer.strategy.root_device
+        if device.type != "cuda" or not dist.is_initialized() or trainer.world_size < 2:
+            raise RuntimeError("Distributed auto-batch requires an initialized multi-rank CUDA process group.")
+        # Reserve the collective buffer before the memory probe. Zero means a rank failed.
+        collective_device = device if dist.get_backend() == "nccl" else torch.device("cpu")
+        safe_batch = torch.zeros((), dtype=torch.int64, device=collective_device)
+        try:
+            with torch.cuda.device(device), torch.random.fork_rng(devices=[device.index]):
+                # Probe a copy before DDP wraps the real model. This isolates probe gradients and mutable buffers.
+                model = copy.deepcopy(getattr(module.model, "_orig_mod", module.model)).to(device)
+                try:
+                    result = resolve_auto_batch_config(
+                        SimpleNamespace(model=model, device=device),
+                        module.model_config,
+                        config,
+                        devices=self.devices,
+                        probe_device=device,
+                    )
+                    safe_batch.fill_(result.safe_micro_batch)
+                finally:
+                    del model
+        except Exception:
+            logger.exception("[auto-batch] Probe failed on rank %s", trainer.global_rank)
+            safe_batch.zero_()
+
+        dist.all_reduce(safe_batch, op=dist.ReduceOp.MIN)
+        batch = int(safe_batch.item())
+        if batch < 1:
+            raise RuntimeError("Auto-batch probing failed on at least one rank. See the rank logs or set batch_size.")
+        target_per_rank = math.ceil(config.auto_batch_target_effective / trainer.world_size)
+        config.batch_size = batch
+        config.grad_accum_steps = recommend_grad_accum_steps(batch, target_per_rank)
+        if module.automatic_optimization:
+            trainer.accumulate_grad_batches = config.grad_accum_steps
+
+        if trainer.is_global_zero:
+            logger.info(
+                "[auto-batch] Agreed batch_size=%s and grad_accum_steps=%s across %s ranks",
+                batch,
+                config.grad_accum_steps,
+                trainer.world_size,
+            )
+            _save_training_config(config, module.model_config, self.class_names)
+            datamodule = getattr(trainer, "datamodule", None)
+            if config.save_dataset_grids and datamodule is not None:
+                _save_dataset_grids(datamodule, config.output_dir)

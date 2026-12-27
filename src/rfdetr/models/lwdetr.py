@@ -50,6 +50,7 @@ from rfdetr.models.math import MLP
 from rfdetr.models.postprocess import PostProcess
 from rfdetr.models.transformer import Transformer, build_transformer
 from rfdetr.utilities.logger import get_logger
+from rfdetr.utilities.shapes import as_pair
 from rfdetr.utilities.tensors import NestedTensor, nested_tensor_from_tensor_list
 
 logger = get_logger()
@@ -79,6 +80,50 @@ def _resize_linear(linear: nn.Linear, num_classes: int) -> nn.Linear:
         new_linear.weight.copy_(new_weight)
         if new_bias is not None and new_linear.bias is not None:
             new_linear.bias.copy_(new_bias)
+    new_linear.weight.requires_grad = linear.weight.requires_grad
+    if linear.bias is not None and new_linear.bias is not None:
+        new_linear.bias.requires_grad = linear.bias.requires_grad
+    return new_linear
+
+
+def _select_linear_rows(linear: nn.Linear, order: list[int]) -> nn.Linear:
+    """Return a new :class:`~torch.nn.Linear` whose row ``i`` is row ``order[i]`` of *linear*.
+
+    Args:
+        linear: Source linear layer.
+        order: The source row each output row takes; a row can be taken more than once or left out.
+
+    Returns:
+        A new layer with ``out_features == len(order)``, on the device and dtype of *linear*.
+
+    Raises:
+        ValueError: If *order* is empty or holds an index outside the rows of *linear*.
+
+    Examples:
+        >>> layer = nn.Linear(2, 3)
+        >>> picked = _select_linear_rows(layer, [2, 0, 0, 1])
+        >>> picked.out_features, bool((picked.weight[1] == layer.weight[0]).all())
+        (4, True)
+        >>> _select_linear_rows(layer, [3])
+        Traceback (most recent call last):
+        ...
+        ValueError: order must name 1 or more rows in range(3), got [3].
+    """
+    rows = linear.weight.shape[0]
+    if not order or min(order) < 0 or max(order) >= rows:
+        raise ValueError(f"order must name 1 or more rows in range({rows}), got {order}.")
+    index = torch.as_tensor(order, dtype=torch.long, device=linear.weight.device)
+    new_linear = nn.Linear(
+        linear.in_features,
+        len(order),
+        bias=linear.bias is not None,
+        device=linear.weight.device,
+        dtype=linear.weight.dtype,
+    )
+    with torch.no_grad():
+        new_linear.weight.copy_(linear.weight.index_select(0, index))
+        if linear.bias is not None and new_linear.bias is not None:
+            new_linear.bias.copy_(linear.bias.index_select(0, index))
     new_linear.weight.requires_grad = linear.weight.requires_grad
     if linear.bias is not None and new_linear.bias is not None:
         new_linear.bias.requires_grad = linear.bias.requires_grad
@@ -141,12 +186,29 @@ class LWDETR(nn.Module):
         Parameters:
             backbone: torch module of the backbone to be used. See backbone.py
             transformer: torch module of the transformer architecture. See transformer.py
-            num_classes: number of object classes
-            num_queries: number of object queries, ie detection slot. This is the maximal number of objects
-                         Conditional DETR can detect in a single image. For COCO, we recommend 100 queries.
+            segmentation_head: Mask head applied to the decoder outputs, or None for a model without masks.
+            num_classes: Number of outputs of the classification head: one more than the largest class id
+                         (``build_model`` passes ``args.num_classes + 1``).
+            num_queries: Number of object queries per group. It does not cap the detections: ``PostProcess`` ranks
+                         query/class pairs and keeps at most ``num_select`` of them, so one query can give detections
+                         of several classes.
             aux_loss: True if auxiliary decoding losses (loss at each decoder layer) are to be used.
-            group_detr: Number of groups to speed detr training. Default is 1.
-            lite_refpoint_refine: TODO
+            group_detr: Number of query groups. Training runs ``num_queries * group_detr`` queries, evaluation
+                         runs the first ``num_queries``. Default is 1.
+            two_stage: If True, the encoder output is scored with its own class and box heads (one copy per group),
+                         and the best scoring proposals initialize the decoder's reference points.
+            lite_refpoint_refine: If True, every decoder layer uses the initial reference points, and boxes are
+                         predicted from each layer's output afterwards. If False, the decoder shares the box head
+                         and refines the reference points after every layer.
+            bbox_reparam: If True, the box head predicts a center offset scaled by the reference box size and a
+                         log scale of its width and height. If False, it predicts an offset that is added to the
+                         reference box before a sigmoid.
+            use_grouppose_keypoints: If True, build the GroupPose keypoint head.
+            num_keypoints_per_class: Number of keypoints of each class, indexed by class id. It cannot have more
+                         entries than ``num_classes``. Only read by the keypoint head; the list is still stored in
+                         the ``_kp_active_mask`` buffer.
+            grouppose_keypoint_dim_downscale: Factor the hidden dimension is divided by to get the width of the
+                         keypoint head.
         """
         super().__init__()
         self.num_queries = num_queries
@@ -185,6 +247,8 @@ class LWDETR(nn.Module):
             )
         # Flag to ensure the zero-pad warning in ``_aggregate_keypoint_class_logits`` is emitted at most once.
         self._kp_zero_pad_warned = False
+        # Flag to ensure the missing-encoder-layers warning in ``update_drop_path`` is emitted at most once.
+        self._drop_path_layers_warned = False
         self.keypoint_embed: MLP | None
         if self.use_grouppose_keypoints:
             self.keypoint_embed = MLP(
@@ -255,6 +319,29 @@ class LWDETR(nn.Module):
             assert self.transformer.enc_out_class_embed is not None
             self.transformer.enc_out_class_embed = nn.ModuleList(
                 [_resize_linear(cast(nn.Linear, m), num_classes) for m in self.transformer.enc_out_class_embed]
+            )
+
+    def reorder_detection_head(self, order: list[int]) -> None:
+        """Rebuild the classification head from its current rows so that row ``i`` takes the weights of row
+        ``order[i]``.
+
+        Replaces ``self.class_embed`` and, when the model uses two-stage detection, each ``enc_out_class_embed`` with a
+        new :class:`torch.nn.Linear` of ``len(order)`` outputs, for a checkpoint whose classes sit in other rows than
+        the model's. Moving the rows and resizing the head in one step lets the rows a smaller or larger head needs be
+        taken straight from the loaded ones, with no tiled copies or cut rows in between.
+
+        Args:
+            order: For each row of the new head, the row of the current head whose weights it takes; a row can be taken
+                more than once or left out.
+
+        Raises:
+            ValueError: If *order* is empty or holds an index outside the rows of the current head.
+        """
+        self.class_embed = _select_linear_rows(self.class_embed, order)
+        if self.two_stage:
+            assert self.transformer.enc_out_class_embed is not None
+            self.transformer.enc_out_class_embed = nn.ModuleList(
+                [_select_linear_rows(cast(nn.Linear, m), order) for m in self.transformer.enc_out_class_embed]
             )
 
     @staticmethod
@@ -361,15 +448,18 @@ class LWDETR(nn.Module):
         self._export = True
         self._forward_origin = self.forward
         self.forward = self.forward_export  # type: ignore[method-assign,assignment]
+        # TODO: the Plus ``PECoreEncoder`` (Atto, Femto, Pico) defines ``export()`` but no ``_export`` attribute, so the
+        #  check below skips it: ``inference()`` and every export path run it with timm's attention forward and the
+        #  empty-prefix RoPE concatenations instead of ``_export_attention_forward``. Setting ``_export = False`` on it
+        #  makes this loop call its ``export()``; on Pico that changed Apple M4 Max latency by under 0.1 ms in eager,
+        #  TorchScript and inductor, so the skip is not what keeps the small sizes slow. Output parity of the swapped
+        #  attention is untested (the check ran on noise, 0 detections). Fix in ``rfdetr_plus`` by adding the attribute.
         for name, m in self.named_modules():
             if hasattr(m, "export") and callable(m.export) and hasattr(m, "_export") and not m._export:
                 m.export()
 
     def _format_keypoint_output(
-        self,
-        keypoints_compact: Tensor,
-        batch_size_expected: int,
-        num_queries_expected: int,
+        self, keypoints_compact: Tensor, batch_size_expected: int, num_queries_expected: int
     ) -> Tensor:
         """Convert compact GroupPose keypoints to class-padded keypoint layout."""
         if not self.use_grouppose_keypoints or not self.num_keypoints_per_class:
@@ -466,7 +556,9 @@ class LWDETR(nn.Module):
             class_boost = class_boost[..., :detection_num_classes]
         return class_boost
 
-    def forward(self, samples: NestedTensor, targets: list[dict[str, Tensor]] | None = None) -> dict[str, Any]:
+    def forward(
+        self, samples: NestedTensor, targets: list[dict[str, Tensor]] | None = None, *, all_layer_masks: bool = False
+    ) -> dict[str, Any]:
         """The forward expects a NestedTensor, which consists of:
 
            - samples.tensor: batched images, of shape [batch_size x 3 x H x W]
@@ -481,6 +573,20 @@ class LWDETR(nn.Module):
                            information on how to retrieve the unnormalized bounding box.
            - "aux_outputs": Optional, only returned when auxiliary losses are activated. It is a list of
                             dictionaries containing the two above keys for each decoder layer.
+
+        Segmentation models also return "pred_masks". In training mode the auxiliary layers and "enc_outputs" carry
+        "pred_masks" too, for the loss; in eval mode they do so only when ``all_layer_masks`` is set, because
+        nothing but the criterion reads them and each is a dense ``(B, Q)`` mask map at the segmentation head's
+        resolution, a quarter of the input size by default.
+
+        Args:
+            samples: Batched images, a ``NestedTensor`` or a list or tensor of images.
+            targets: Unused; kept for call compatibility.
+            all_layer_masks: In eval mode, also compute the segmentation masks of the auxiliary decoder layers and
+                of the encoder proposals, as a loss on eval-mode outputs needs. Training mode always computes them.
+
+        Returns:
+            The prediction dict described above.
         """
         if isinstance(samples, (list, Tensor)):
             samples = nested_tensor_from_tensor_list(samples)
@@ -504,6 +610,8 @@ class LWDETR(nn.Module):
 
         if self.segmentation_head is not None:
             seg_head_fwd = self.segmentation_head.sparse_forward if self.training else self.segmentation_head.forward
+        # Only SetCriterion reads the auxiliary-layer and encoder-proposal masks.
+        aux_masks = self.training or all_layer_masks
 
         cross_attn_srcs = None
         if cross_attn_features is not None:
@@ -521,11 +629,15 @@ class LWDETR(nn.Module):
             cross_attn_srcs=cross_attn_srcs,
         )
         if self.use_grouppose_keypoints:
-            hs, ref_unsigmoid, hs_enc, ref_enc, keypoint_hs, enc_kp_predictions, _ = transformer_outputs
+            hs, ref_unsigmoid, hs_enc, ref_enc, keypoint_hs, enc_kp_predictions = transformer_outputs[:6]
         else:
             hs, ref_unsigmoid, hs_enc, ref_enc = transformer_outputs[:4]
             keypoint_hs = None
             enc_kp_predictions = None
+        # Last element: enc_out_class_embed's output at the two-stage selected positions, already
+        # gathered by Transformer._two_stage_group_selection -- None on the rare fallback path
+        # (custom/heterogeneous group modules), where the loop below still recomputes it.
+        cls_ts = transformer_outputs[-1]
 
         out: dict[str, Any] = {}
         if hs is not None:
@@ -572,7 +684,13 @@ class LWDETR(nn.Module):
                 outputs_class = outputs_class + self._aggregate_keypoint_class_logits(outputs_keypoints)
 
             if self.segmentation_head is not None:
-                outputs_masks = seg_head_fwd(features[0].tensors, hs, cast(tuple[int, int], samples.tensors.shape[-2:]))
+                image_size = cast(tuple[int, int], samples.tensors.shape[-2:])
+                if aux_masks:
+                    outputs_masks = seg_head_fwd(features[0].tensors, hs, image_size)
+                else:
+                    outputs_masks = self.segmentation_head.forward(
+                        features[0].tensors, hs, image_size, final_layer_only=True
+                    )
 
             out = {"pred_logits": outputs_class[-1], "pred_boxes": outputs_coord[-1]}
             if self.segmentation_head is not None:
@@ -585,21 +703,27 @@ class LWDETR(nn.Module):
                 out["aux_outputs"] = self._set_aux_loss(
                     outputs_class,
                     outputs_coord,
-                    outputs_masks if self.segmentation_head is not None else None,
+                    outputs_masks if self.segmentation_head is not None and aux_masks else None,
                     outputs_keypoints,
                     outputs_depth,
                 )
 
         if self.two_stage:
             assert self.transformer.enc_out_class_embed is not None
-            group_detr = self.group_detr if self.training else 1
-            hs_enc_list = hs_enc.chunk(group_detr, dim=1)
-            cls_enc_list = []
-            for g_idx in range(group_detr):
-                cls_enc_gidx = self.transformer.enc_out_class_embed[g_idx](hs_enc_list[g_idx])
-                cls_enc_list.append(cls_enc_gidx)
+            if cls_ts is not None:
+                # Already computed by Transformer._two_stage_group_selection: enc_out_class_embed is a
+                # plain per-position Linear, so its output gathered at the selected positions there is
+                # exactly what re-running it here on the same gathered hidden state would produce.
+                cls_enc = cls_ts
+            else:
+                group_detr = self.group_detr if self.training else 1
+                hs_enc_list = hs_enc.chunk(group_detr, dim=1)
+                cls_enc_list = []
+                for g_idx in range(group_detr):
+                    cls_enc_gidx = self.transformer.enc_out_class_embed[g_idx](hs_enc_list[g_idx])
+                    cls_enc_list.append(cls_enc_gidx)
 
-            cls_enc = torch.cat(cls_enc_list, dim=1)
+                cls_enc = torch.cat(cls_enc_list, dim=1)
             depth_enc = self.depth_embed(hs_enc).sigmoid() * self.z_max if self.depth_head_enabled else None
             keypoints_enc = None
             if self.use_grouppose_keypoints and enc_kp_predictions is not None:
@@ -610,7 +734,8 @@ class LWDETR(nn.Module):
                 )
                 cls_enc = cls_enc + self._aggregate_keypoint_class_logits(keypoints_enc)
 
-            if self.segmentation_head is not None:
+            # Without decoder layers the encoder proposals are the predictions, so their masks are always needed.
+            if self.segmentation_head is not None and (aux_masks or hs is None):
                 masks_enc = seg_head_fwd(
                     features[0].tensors,
                     [
@@ -622,7 +747,7 @@ class LWDETR(nn.Module):
 
             if hs is not None:
                 out["enc_outputs"] = {"pred_logits": cls_enc, "pred_boxes": ref_enc}
-                if self.segmentation_head is not None:
+                if self.segmentation_head is not None and aux_masks:
                     out["enc_outputs"]["pred_masks"] = masks_enc
                 if keypoints_enc is not None:
                     out["enc_outputs"]["pred_keypoints"] = keypoints_enc
@@ -640,6 +765,15 @@ class LWDETR(nn.Module):
         return out
 
     def forward_export(self, tensors: Tensor) -> tuple[Tensor, ...]:
+        """Run the export graph on a plain image batch.
+
+        Args:
+            tensors: Normalized images of shape ``(B, 3, H, W)``.
+
+        Returns:
+            ``(boxes, logits)`` for detection, ``(boxes, logits, masks)`` for segmentation, or
+            ``(boxes, logits, keypoints)`` for keypoint models.
+        """
         srcs, _, poss, cross_attn_srcs = self.backbone(tensors)
         # only use one group in inference
         refpoint_embed_weight = self.refpoint_embed.weight[: self.num_queries]
@@ -654,7 +788,7 @@ class LWDETR(nn.Module):
             cross_attn_srcs=cross_attn_srcs,
         )
         if self.use_grouppose_keypoints:
-            hs, ref_unsigmoid, hs_enc, ref_enc, keypoint_hs, enc_kp_predictions, _ = transformer_outputs
+            hs, ref_unsigmoid, hs_enc, ref_enc, keypoint_hs, enc_kp_predictions, _ = transformer_outputs[:7]
         else:
             hs, ref_unsigmoid, hs_enc, ref_enc = transformer_outputs[:4]
             keypoint_hs = None
@@ -679,9 +813,15 @@ class LWDETR(nn.Module):
                 if keypoint_hs is None:
                     raise ValueError("use_grouppose_keypoints=True requires keypoint_hs from transformer outputs.")
                 outputs_keypoints_delta = self.keypoint_embed(keypoint_hs)
-                ref_wh = ref_unsigmoid[..., 2:].unsqueeze(-2)
-                ref_xy = ref_unsigmoid[..., :2].unsqueeze(-2)
-                keypoints_xy = outputs_keypoints_delta[..., :2] * ref_wh + ref_xy
+                # Same math as ``forward``'s ``delta_xy * ref_wh.unsqueeze(-2) + ref_xy.unsqueeze(-2)``, but on the
+                # flattened ``(..., K * 2)`` layout: onnx2tf mis-transposes the rank-4 broadcast over the keypoint
+                # axis and the TFLite conversion fails (#1514). ``repeat`` with a full-rank argument, not ``tile``: the
+                # ONNX lowering of ``tile`` adds ``If`` nodes that onnxsim cannot simplify.
+                delta_xy = outputs_keypoints_delta[..., :2]
+                repeats = (*([1] * (ref_unsigmoid.dim() - 1)), delta_xy.shape[-2])
+                ref_wh = ref_unsigmoid[..., 2:].repeat(repeats)
+                ref_xy = ref_unsigmoid[..., :2].repeat(repeats)
+                keypoints_xy = (delta_xy.flatten(-2) * ref_wh + ref_xy).view(delta_xy.shape)
                 keypoints_other = outputs_keypoints_delta[..., 2:]
                 outputs_keypoints = torch.cat([keypoints_xy, keypoints_other], dim=-1)
                 if outputs_keypoints.dim() == 5:
@@ -787,12 +927,25 @@ class LWDETR(nn.Module):
         Args:
             drop_path_rate: Maximum drop path rate (applied to last layer).
             vit_encoder_num_layers: Number of encoder layers to update.
+
+        Note:
+            When the encoder exposes no recognised layer layout (see ``_get_backbone_encoder_layers``) the schedule
+            cannot be applied; a positive ``drop_path_rate`` then logs a warning, once per model instance.
         """
         layers = self._get_backbone_encoder_layers()
         if layers is None:
+            if drop_path_rate > 0 and not self._drop_path_layers_warned:
+                logger.warning(
+                    "drop_path_rate=%s was requested but the backbone encoder exposes no recognised layer layout "
+                    "(expected `blocks`, `trunk.blocks` or the HuggingFace DINOv2 `encoder.encoder.layer`); the "
+                    "drop-path schedule is skipped. This warning is emitted once per model instance.",
+                    drop_path_rate,
+                )
+                self._drop_path_layers_warned = True
             return
         n = min(vit_encoder_num_layers, len(layers))
-        dp_rates = [x.item() for x in torch.linspace(0, drop_path_rate, n)]
+        # Float32 can round an accepted rate just below one to one, causing division by zero in drop path.
+        dp_rates = [x.item() for x in torch.linspace(0, drop_path_rate, n, dtype=torch.float64)]
         for i in range(n):
             if hasattr(layers[i], "drop_path") and hasattr(layers[i].drop_path, "drop_prob"):
                 layers[i].drop_path.drop_prob = dp_rates[i]  # type: ignore[union-attr]
@@ -832,7 +985,7 @@ def build_model(args: "BuilderArgs") -> LWDETR | tuple[Any, None, None]:
         target_shape=(
             args.shape
             if hasattr(args, "shape")
-            else ((args.resolution, args.resolution) if hasattr(args, "resolution") else (640, 640))
+            else (as_pair(args.resolution) if hasattr(args, "resolution") else (640, 640))
         ),
         rms_norm=args.rms_norm,
         backbone_lora=args.backbone_lora,
@@ -978,9 +1131,7 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
 
 
 def build_model_from_config(
-    model_config: "ModelConfig",
-    train_config: "TrainConfig" | None = None,
-    defaults: ModelDefaults = MODEL_DEFAULTS,
+    model_config: "ModelConfig", train_config: "TrainConfig" | None = None, defaults: ModelDefaults = MODEL_DEFAULTS
 ) -> LWDETR:
     """Build an LWDETR model directly from a ModelConfig.
 
@@ -1026,9 +1177,7 @@ def build_model_from_config(
 
 
 def build_criterion_from_config(
-    model_config: "ModelConfig",
-    train_config: "TrainConfig",
-    defaults: ModelDefaults = MODEL_DEFAULTS,
+    model_config: "ModelConfig", train_config: "TrainConfig", defaults: ModelDefaults = MODEL_DEFAULTS
 ) -> tuple[SetCriterion, PostProcess]:
     """Build criterion and postprocessor directly from config objects.
 

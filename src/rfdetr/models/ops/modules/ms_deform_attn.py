@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from collections.abc import Callable
 from typing import cast
 
 import torch
@@ -25,6 +26,7 @@ from torch import Tensor, nn
 from torch.nn.init import constant_, xavier_uniform_
 
 from rfdetr.models.ops.functions import ms_deform_attn_core_pytorch
+from rfdetr.utilities.tensors import _bilinear_grid_sample
 
 
 def _is_power_of_2(n: int) -> bool:
@@ -35,6 +37,11 @@ def _is_power_of_2(n: int) -> bool:
 
 class MSDeformAttn(nn.Module):
     """Multi-Scale Deformable Attention Module."""
+
+    #: Samples each level's value map in the deformable-attention core. An exporter, or ``RFDETR.inference()`` for the
+    #: snapshot it builds, can set a sampler of its own on the module instances of the copy it owns; the class default
+    #: serves every other caller.
+    grid_sample: Callable[..., Tensor] = staticmethod(_bilinear_grid_sample)
 
     def __init__(self, d_model: int = 256, n_levels: int = 4, n_heads: int = 8, n_points: int = 4) -> None:
         """Multi-Scale Deformable Attention Module :param d_model      hidden dimension :param n_levels     number of
@@ -166,7 +173,9 @@ class MSDeformAttn(nn.Module):
             expected_len_in = (input_spatial_shapes[:, 0] * input_spatial_shapes[:, 1]).sum()
         error_msg = "input_spatial_shapes must match the flattened input length"
         if self._export:
-            torch._assert(expected_len_in == len_input, error_msg)  # type: ignore[no-untyped-call]
+            # Keep the assertion call direct. A typing.cast whose signature contains ``bool | Tensor`` makes
+            # Dynamo evaluate the union type inside forward(), inserting one graph break per decoder call.
+            torch._assert(expected_len_in == len_input, error_msg)
         else:
             assert expected_len_in == len_input, error_msg
 
@@ -253,5 +262,6 @@ class MSDeformAttn(nn.Module):
             sampling_locations,
             attention_weights,
             value_spatial_shapes_hw=input_spatial_shapes_hw,
+            grid_sample=self.grid_sample,
         )
         return cast(Tensor, self.output_proj(output))

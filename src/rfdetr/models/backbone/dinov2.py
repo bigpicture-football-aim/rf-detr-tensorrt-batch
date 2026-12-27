@@ -15,15 +15,81 @@ from typing import Any, cast
 import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import Tensor, nn
-from transformers import AutoBackbone
 
 from rfdetr.models.backbone.dinov2_with_windowed_attn import (
     WindowedDinov2WithRegistersBackbone,
     WindowedDinov2WithRegistersConfig,
 )
 from rfdetr.utilities.logger import get_logger
+from rfdetr.utilities.shapes import as_pair
 
 logger = get_logger()
+
+#: Hub commits whose ``model.safetensors`` keys match the windowed backbone exactly. They are the ``main`` commits the
+#: weights were verified at, so a cache filled from ``main`` before the pin still serves them offline. A repository
+#: missing here loads its ``main`` branch.
+_DINOV2_HUB_REVISIONS = {
+    "facebook/dinov2-small": "ed25f3a31f01632728cabb09d1542f84ab7b0056",
+    "facebook/dinov2-base": "f9e44c814b77203eaa57a6bdbbd535f21ede1415",
+    "facebook/dinov2-with-registers-small": "0d9846e56b43a21fa46d7f3f5070f0506a5795a9",
+}
+
+#: Install hint raised when the hub weight loader's optional packages are missing.
+_HUB_WEIGHTS_INSTALL_HINT = (
+    "Loading DINOv2 weights from the Hugging Face Hub needs `huggingface_hub` and `safetensors`. They are used only "
+    "when a patch-14 DINOv2 backbone with 37 positional encodings is built with `pretrain_weights=None` (for example "
+    "the deprecated RF-DETR Base configs). Install them with `pip install huggingface_hub safetensors`, or "
+    '`pip install "rfdetr[train]"`, or pass RF-DETR `pretrain_weights`.'
+)
+
+
+def _load_dinov2_hub_weights(encoder: nn.Module, repo_id: str) -> None:
+    """Load a DINOv2 hub checkpoint into a windowed backbone, replacing every parameter.
+
+    The file is ``model.safetensors`` at the pinned commit of ``repo_id`` (``main`` for an unpinned repository),
+    fetched through the Hugging Face cache, so ``HF_HOME``, ``HF_HUB_CACHE``, ``HF_HUB_OFFLINE``, ``HF_ENDPOINT`` and
+    ``HF_TOKEN`` apply. The load is strict and assigns the file's tensors, so the encoder may be built on the meta
+    device.
+
+    Args:
+        encoder: Backbone whose state-dict keys match the checkpoint.
+        repo_id: Hub repository, such as ``"facebook/dinov2-small"``.
+
+    Raises:
+        ImportError: If ``huggingface_hub`` or ``safetensors`` is not installed.
+        RuntimeError: If the checkpoint's keys or shapes differ from the encoder's.
+    """
+    try:
+        from huggingface_hub import hf_hub_download  # optional dependency, only for hub weights
+        from safetensors.torch import load_file  # optional dependency, only for hub weights
+    except ImportError as error:
+        raise ImportError(_HUB_WEIGHTS_INSTALL_HINT) from error
+
+    revision = _DINOV2_HUB_REVISIONS.get(repo_id)
+    if revision is None:
+        logger.info(f"No pinned revision for {repo_id}; loading its weights from the main branch.")
+    weights_path = hf_hub_download(repo_id, "model.safetensors", revision=revision)
+    encoder.load_state_dict(load_file(weights_path), strict=True, assign=True)
+
+
+def _auto_backbone_class() -> Any:
+    """Return ``transformers.AutoBackbone``, which builds the non-windowed DINOv2 backbones.
+
+    Returns:
+        The ``AutoBackbone`` class.
+
+    Raises:
+        ImportError: If ``transformers`` is not installed.
+    """
+    try:
+        from transformers import AutoBackbone  # optional dependency, only for non-windowed backbones
+    except ImportError as error:
+        raise ImportError(
+            "A non-windowed DINOv2 backbone (`use_windowed_attn=False`) is built with `transformers`. "
+            "Install it with `pip install transformers`."
+        ) from error
+    return AutoBackbone
+
 
 size_to_width = {
     "tiny": 192,
@@ -50,7 +116,7 @@ def get_config(size: str, use_registers: bool) -> dict[str, Any]:
     current_dir = os.path.dirname(os.path.abspath(__file__))
     configs_dir = os.path.join(current_dir, "dinov2_configs")
     config_path = os.path.join(configs_dir, config_dict[size])
-    with open(config_path) as f:
+    with open(config_path, encoding="utf-8") as f:
         dino_config: dict[str, Any] = json.load(f)
     return dino_config
 
@@ -109,7 +175,7 @@ class DinoV2(nn.Module):
         load_dinov2_weights: bool = True,
         patch_size: int = 14,
         num_windows: int = 4,
-        positional_encoding_size: int = 37,
+        positional_encoding_size: int | tuple[int, int] = 37,
         drop_path_rate: float = 0.0,
         window_block_indexes: list[int] | None = None,
     ) -> None:
@@ -134,7 +200,7 @@ class DinoV2(nn.Module):
                     "drop_path_rate > 0.0 is not supported for non-windowed DinoV2 backbones."
                     " drop_path will be ignored."
                 )
-            self.encoder = AutoBackbone.from_pretrained(  # type: ignore[no-untyped-call]
+            self.encoder = _auto_backbone_class().from_pretrained(
                 name,
                 out_features=[f"stage{i}" for i in out_feature_indexes],
                 return_dict=False,
@@ -159,23 +225,37 @@ class DinoV2(nn.Module):
             dino_config["out_features"] = [f"stage{i}" for i in out_feature_indexes]
             dino_config["drop_path_rate"] = drop_path_rate
 
-            implied_resolution = positional_encoding_size * patch_size
+            # A side length is kept as one, so a square grid is configured exactly as before.
+            implied_resolution: int | tuple[int, int]
+            if isinstance(positional_encoding_size, int):
+                implied_resolution = positional_encoding_size * patch_size
+            else:
+                grid_height, grid_width = as_pair(positional_encoding_size)
+                implied_resolution = (grid_height * patch_size, grid_width * patch_size)
+                if grid_height == grid_width:
+                    implied_resolution = implied_resolution[0]
+            # `load_dinov2_weights` is False when RF-DETR pretrained weights overwrite the backbone or pretraining
+            # is disabled, so only warn when DINOv2 weights were requested. Snapshot before the checks below clear
+            # `load_dinov2_weights`, so each check sees the caller's request.
+            dinov2_weights_requested = load_dinov2_weights
 
             if implied_resolution != dino_config["image_size"]:
-                logger.warning(
-                    "Using a different number of positional encodings than DINOv2, which means"
-                    " we're not loading DINOv2 backbone weights. This is not a problem if"
-                    " finetuning a pretrained RF-DETR model."
-                )
+                if dinov2_weights_requested:
+                    logger.warning(
+                        "Using a different number of positional encodings than DINOv2, which means"
+                        " we're not loading DINOv2 backbone weights and the backbone starts from random"
+                        " initialization. Load pretrained RF-DETR weights or a checkpoint to initialize it."
+                    )
                 dino_config["image_size"] = implied_resolution
                 load_dinov2_weights = False
 
             if patch_size != 14:
-                logger.warning(
-                    f"Using patch size {patch_size} instead of 14, which means we're not loading"
-                    " DINOv2 backbone weights. This is not a problem if finetuning a pretrained"
-                    " RF-DETR model."
-                )
+                if dinov2_weights_requested:
+                    logger.warning(
+                        f"Using patch size {patch_size} instead of 14, which means we're not loading"
+                        " DINOv2 backbone weights and the backbone starts from random initialization."
+                        " Load pretrained RF-DETR weights or a checkpoint to initialize it."
+                    )
                 dino_config["patch_size"] = patch_size
                 load_dinov2_weights = False
 
@@ -194,14 +274,15 @@ class DinoV2(nn.Module):
                     num_register_tokens=0,
                     gradient_checkpointing=gradient_checkpointing,
                 )
-            self.encoder = (
-                WindowedDinov2WithRegistersBackbone.from_pretrained(
-                    name,
-                    config=windowed_dino_config,
-                )
-                if load_dinov2_weights
-                else WindowedDinov2WithRegistersBackbone(windowed_dino_config)
-            )
+            if load_dinov2_weights:
+                # Build on the meta device: no random initialization runs, so the generator is left as it was for
+                # the decoder and heads built next, and the hub weights then replace every parameter.
+                with torch.device("meta"):
+                    encoder = WindowedDinov2WithRegistersBackbone(windowed_dino_config)
+                _load_dinov2_hub_weights(encoder, name)
+                self.encoder = encoder.eval()
+            else:
+                self.encoder = WindowedDinov2WithRegistersBackbone(windowed_dino_config)
 
         self._out_feature_channels = [size_to_width[size]] * len(out_feature_indexes)
         self._export = False
@@ -210,13 +291,19 @@ class DinoV2(nn.Module):
         if self._export:
             return
         self._export = True
-        shape = self.shape
+        shape = as_pair(self.shape)
+        embeddings = self.encoder.embeddings
+        # The windowed encoder records the (height, width) grid of its position embeddings. The non-windowed
+        # `transformers` encoder does not, and its grid is always square.
+        grid_size = getattr(embeddings, "patch_grid_size", None)
+        if grid_size is None:
+            grid_side = math.isqrt(embeddings.position_embeddings.shape[1] - 1)
+            grid_size = (grid_side, grid_side)
 
         def make_new_interpolated_pos_encoding(
             position_embeddings: Tensor, patch_size: int, height: int, width: int
         ) -> Tensor:
 
-            num_positions = position_embeddings.shape[1] - 1
             dim = position_embeddings.shape[-1]
             height = height // patch_size
             width = width // patch_size
@@ -225,9 +312,7 @@ class DinoV2(nn.Module):
             patch_pos_embed = position_embeddings[:, 1:]
 
             # Reshape and permute
-            patch_pos_embed = patch_pos_embed.reshape(
-                1, int(math.sqrt(num_positions)), int(math.sqrt(num_positions)), dim
-            )
+            patch_pos_embed = patch_pos_embed.reshape(1, grid_size[0], grid_size[1], dim)
             patch_pos_embed = patch_pos_embed.permute(0, 3, 1, 2)
 
             # Use bicubic interpolation, disabling antialias only on MPS devices
@@ -264,6 +349,10 @@ class DinoV2(nn.Module):
             return cast(Tensor, old_interpolate_pos_encoding(embeddings, height, width))
 
         self.encoder.embeddings.position_embeddings = nn.Parameter(new_positions)
+        if hasattr(embeddings, "patch_grid_size"):
+            # The table now lies on the export grid, which is what the fallback interpolation must reshape it to.
+            patch_size = self.encoder.config.patch_size
+            embeddings.patch_grid_size = (shape[0] // patch_size, shape[1] // patch_size)
         self.encoder.embeddings.interpolate_pos_encoding = types.MethodType(
             new_interpolate_pos_encoding, self.encoder.embeddings
         )

@@ -27,7 +27,7 @@ from torchvision import tv_tensors
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms.v2 import functional
 
-from rfdetr.datasets._aug_utils import IMAGE_LEVEL_TARGET_FIELDS
+from rfdetr.datasets._aug_utils import IMAGE_LEVEL_TARGET_FIELDS, keypoint_flip_permutation
 
 # Fields skipped by the per-instance keep-mask filter. ``labels`` is deliberately NOT included:
 # this torchvision path filters ``labels`` directly with the keep mask (see
@@ -41,7 +41,7 @@ _Target: TypeAlias = Optional[Dict[str, Any]]
 _TransformResult: TypeAlias = Tuple[_ImageInput, _Target]
 
 
-def _image_size(image: Image.Image | torch.Tensor) -> tuple[int, int]:
+def _image_size(image: _ImageInput) -> tuple[int, int]:
     """Return image size as ``(height, width)``.
 
     Args:
@@ -125,6 +125,9 @@ def _filter_per_instance_fields(target: Dict[str, Any], keep: torch.Tensor, boxe
 def _mark_invisible_keypoints(keypoints: torch.Tensor, height: int, width: int) -> torch.Tensor:
     """Clear keypoints that are invisible or outside the image.
 
+    Keypoints use continuous coordinates, so both image edges are inside: ``0 <= x <= width`` and
+    ``0 <= y <= height``. A horizontal flip maps ``x = 0`` to ``x = width`` and keeps such a point visible.
+
     Args:
         keypoints: Keypoint tensor of shape ``(N, K, 3)``.
         height: Image height.
@@ -137,7 +140,10 @@ def _mark_invisible_keypoints(keypoints: torch.Tensor, height: int, width: int) 
         return keypoints
     visible = keypoints[..., 2] > 0
     inside = (
-        (keypoints[..., 0] >= 0) & (keypoints[..., 0] < width) & (keypoints[..., 1] >= 0) & (keypoints[..., 1] < height)
+        (keypoints[..., 0] >= 0)
+        & (keypoints[..., 0] <= width)
+        & (keypoints[..., 1] >= 0)
+        & (keypoints[..., 1] <= height)
     )
     invalid = ~(visible & inside)
     if not invalid.any():
@@ -188,9 +194,7 @@ class RandomSelect:
         self.transform2 = transform2
         self.p = p
 
-    def __call__(
-        self, image: Image.Image | torch.Tensor, target: Optional[Dict[str, Any]] = None
-    ) -> Tuple[Image.Image | torch.Tensor, Optional[Dict[str, Any]]]:
+    def __call__(self, image: _ImageInput, target: _Target = None) -> _TransformResult:
         """Apply one of the configured transforms.
 
         Args:
@@ -229,9 +233,7 @@ class RandomChoice:
             raise ValueError("transforms must contain at least one transform")
         self.transforms = list(transforms)
 
-    def __call__(
-        self, image: Image.Image | torch.Tensor, target: Optional[Dict[str, Any]] = None
-    ) -> Tuple[Image.Image | torch.Tensor, Optional[Dict[str, Any]]]:
+    def __call__(self, image: _ImageInput, target: _Target = None) -> _TransformResult:
         """Apply one randomly selected transform.
 
         Args:
@@ -266,9 +268,7 @@ class Compose:
     def __init__(self, transforms: Sequence[Any]) -> None:
         self.transforms = list(transforms)
 
-    def __call__(
-        self, image: Image.Image | torch.Tensor, target: Optional[Dict[str, Any]] = None
-    ) -> Tuple[Image.Image | torch.Tensor, Optional[Dict[str, Any]]]:
+    def __call__(self, image: _ImageInput, target: _Target = None) -> _TransformResult:
         """Apply transforms in order.
 
         Args:
@@ -308,9 +308,7 @@ class RandomResize:
         self.sizes = [int(size) for size in sizes]
         self.max_size = max_size
 
-    def __call__(
-        self, image: Image.Image | torch.Tensor, target: Optional[Dict[str, Any]] = None
-    ) -> Tuple[Image.Image | torch.Tensor, Optional[Dict[str, Any]]]:
+    def __call__(self, image: _ImageInput, target: _Target = None) -> _TransformResult:
         """Resize the image and spatial target fields.
 
         Args:
@@ -345,14 +343,16 @@ class RandomResize:
             size = int(round(max_size * min_original / max_original))
 
         if (width <= height and width == size) or (height <= width and height == size):
-            return height, width
-
-        if width < height:
+            new_height, new_width = height, width
+        elif width < height:
             new_width = size
             new_height = int(round(size * height / width))
         else:
             new_height = size
             new_width = int(round(size * width / height))
+        if max_size is not None:
+            # The capped short side is rounded, so the long side computed from it can land a pixel or two past the cap.
+            new_height, new_width = min(new_height, max_size), min(new_width, max_size)
         return new_height, new_width
 
 
@@ -379,9 +379,7 @@ class Resize:
     def __init__(self, size: tuple[int, int]) -> None:
         self.size = (int(size[0]), int(size[1]))
 
-    def __call__(
-        self, image: Image.Image | torch.Tensor, target: Optional[Dict[str, Any]] = None
-    ) -> Tuple[Image.Image | torch.Tensor, Optional[Dict[str, Any]]]:
+    def __call__(self, image: _ImageInput, target: _Target = None) -> _TransformResult:
         """Resize the image and spatial target fields.
 
         Args:
@@ -399,12 +397,18 @@ class Resize:
         # ~1.52 ms (identical); it only changes tensor input (~0.55 vs 0.45 ms). Kept True so tensor
         # inputs match PIL's always-on antialiasing rather than as a perf lever -- do not flip it to
         # speed up the CPU path; it would not (the cost is PIL.resize itself, not antialiasing).
-        image = functional.resize(
-            image,
-            [new_height, new_width],
-            interpolation=InterpolationMode.BILINEAR,
-            antialias=True,
-        )
+        if isinstance(image, Image.Image) and image.mode in ("LA", "RGBA"):
+            # Pillow weights the color planes of an alpha mode by the last plane when it resamples. That plane is
+            # a data channel here (``num_channels=4``), so each plane is resized on its own.
+            size = (new_width, new_height)
+            image = Image.merge(image.mode, [band.resize(size, Image.Resampling.BILINEAR) for band in image.split()])
+        else:
+            image = functional.resize(
+                image,
+                [new_height, new_width],
+                interpolation=InterpolationMode.BILINEAR,
+                antialias=True,
+            )
         if target is None:
             return image, None
 
@@ -423,8 +427,10 @@ class Resize:
             )
         if "keypoints" in target_out:
             keypoints = target_out["keypoints"].float().clone()
-            keypoints[..., 0] = keypoints[..., 0] * ratio_width
-            keypoints[..., 1] = keypoints[..., 1] * ratio_height
+            # Multiply, then divide: an edge point (x == old_width) maps to exactly new_width. Multiplying by the
+            # precomputed float ratio can round one ulp past it in float32 and get the point cleared as outside.
+            keypoints[..., 0] = keypoints[..., 0] * new_width / old_width
+            keypoints[..., 1] = keypoints[..., 1] * new_height / old_height
             keypoints = _mark_invisible_keypoints(keypoints, new_height, new_width)
             target_out["keypoints"] = keypoints
         if "area" in target_out:
@@ -433,7 +439,7 @@ class Resize:
 
 
 class RandomSizedCrop:
-    """Crop a random square-ish region and resize it to a fixed output size.
+    """Crop a random region with the output's aspect ratio and resize it to a fixed output size.
 
     Note:
         Not a reimplementation of an existing torchvision transform. The closest analog,
@@ -444,20 +450,26 @@ class RandomSizedCrop:
         rather than a different implementation of the same one.
 
     Args:
-        min_max_height: Inclusive candidate range for the crop height.
+        min_max_height: Inclusive candidate range for the crop's shorter side: its height and width for a square
+            output. The longer side follows the output's aspect ratio, and both shrink together to fit the image.
         size: Output ``(height, width)`` after crop resizing.
+        recompute_boxes_from_masks: Derive boxes from visible mask pixels. Disable when Kornia computes the final boxes.
 
     Examples:
         >>> cropper = RandomSizedCrop((384, 600), (640, 640))
+        >>> image, _ = RandomSizedCrop((100, 100), (64, 112))(Image.new("RGB", (350, 200)))
+        >>> image.size
+        (112, 64)
     """
 
-    def __init__(self, min_max_height: tuple[int, int], size: tuple[int, int]) -> None:
+    def __init__(
+        self, min_max_height: tuple[int, int], size: tuple[int, int], *, recompute_boxes_from_masks: bool = True
+    ) -> None:
         self.min_max_height = (int(min_max_height[0]), int(min_max_height[1]))
         self.size = (int(size[0]), int(size[1]))
+        self.recompute_boxes_from_masks = recompute_boxes_from_masks
 
-    def __call__(
-        self, image: Image.Image | torch.Tensor, target: Optional[Dict[str, Any]] = None
-    ) -> Tuple[Image.Image | torch.Tensor, Optional[Dict[str, Any]]]:
+    def __call__(self, image: _ImageInput, target: _Target = None) -> _TransformResult:
         """Crop and resize the image and spatial target fields.
 
         Args:
@@ -468,15 +480,27 @@ class RandomSizedCrop:
             Cropped and resized image and target.
         """
         height, width = _image_size(image)
+        short_out, long_out = sorted(self.size)
+        wide = self.size[0] <= self.size[1]
+        short_side, long_side = (height, width) if wide else (width, height)
         min_crop, max_crop = self.min_max_height
-        max_crop = min(max_crop, height, width)
+        # The crop keeps the output's aspect ratio, so its shorter side is also bounded by what the longer one allows.
+        max_crop = min(max_crop, short_side, max(1, long_side * short_out // long_out))
         min_crop = min(min_crop, max_crop)
         crop_size = int(torch.randint(min_crop, max_crop + 1, ()).item()) if max_crop > min_crop else max_crop
-        crop_height = min(crop_size, height)
-        crop_width = min(crop_size, width)
+        crop_long = min(round(crop_size * long_out / short_out), long_side)
+        crop_height, crop_width = (crop_size, crop_long) if wide else (crop_long, crop_size)
         top = int(torch.randint(0, height - crop_height + 1, ()).item()) if height > crop_height else 0
         left = int(torch.randint(0, width - crop_width + 1, ()).item()) if width > crop_width else 0
-        image, target = crop(image, target, top, left, crop_height, crop_width)
+        image, target = crop(
+            image,
+            target,
+            top,
+            left,
+            crop_height,
+            crop_width,
+            recompute_boxes_from_masks=self.recompute_boxes_from_masks,
+        )
         return Resize(self.size)(image, target)
 
 
@@ -491,6 +515,10 @@ class RandomHorizontalFlip:
         wraps native ``functional.horizontal_flip`` for the image/box/mask geometry (box flip via
         :func:`_apply_to_boxes`) and adds the manual keypoint mirror + visibility handling +
         flip-pair swap on top.
+
+        Keypoints use continuous coordinates: the centre of pixel ``i`` is ``i + 0.5``, the same convention as
+        boxes. A flipped keypoint therefore lands at ``width - x``, not ``width - 1 - x``, which would assume
+        integer pixel centres.
 
     Args:
         p: Flip probability.
@@ -509,9 +537,7 @@ class RandomHorizontalFlip:
                 f"keypoint_flip_pairs must have an even number of elements, got {len(self.keypoint_flip_pairs)}"
             )
 
-    def __call__(
-        self, image: Image.Image | torch.Tensor, target: Optional[Dict[str, Any]] = None
-    ) -> Tuple[Image.Image | torch.Tensor, Optional[Dict[str, Any]]]:
+    def __call__(self, image: _ImageInput, target: _Target = None) -> _TransformResult:
         """Randomly flip the image and target.
 
         Args:
@@ -537,29 +563,26 @@ class RandomHorizontalFlip:
         if "keypoints" in target_out:
             keypoints = target_out["keypoints"].clone()
             visible = keypoints[..., 2] > 0
-            keypoints[..., 0] = (width - 1) - keypoints[..., 0]
+            # Continuous coordinates, same as the box flip: width - x, not width - 1 - x (integer pixel centres).
+            keypoints[..., 0] = width - keypoints[..., 0]
             invisible = (~visible).unsqueeze(-1)  # (N, K, 1) for masked_fill on (N, K, 3)
             keypoints[..., :2] = keypoints[..., :2].masked_fill(invisible, 0.0)
             if self.keypoint_flip_pairs:
-                pairs = self.keypoint_flip_pairs
-                perm = list(range(keypoints.shape[1]))
-                for i in range(0, len(pairs), 2):
-                    ai, bi = pairs[i], pairs[i + 1]
-                    if ai < keypoints.shape[1] and bi < keypoints.shape[1]:
-                        perm[ai], perm[bi] = perm[bi], perm[ai]
-                keypoints = keypoints[:, perm, :]
+                keypoints = keypoints[:, keypoint_flip_permutation(self.keypoint_flip_pairs, keypoints.shape[1]), :]
             target_out["keypoints"] = _mark_invisible_keypoints(keypoints, height, width)
         return image, target_out
 
 
 def crop(
-    image: Image.Image | torch.Tensor,
+    image: _ImageInput,
     target: Optional[Dict[str, Any]],
     top: int,
     left: int,
     height: int,
     width: int,
-) -> Tuple[Image.Image | torch.Tensor, Optional[Dict[str, Any]]]:
+    *,
+    recompute_boxes_from_masks: bool = True,
+) -> _TransformResult:
     """Crop an image and associated spatial target fields.
 
     Note:
@@ -571,7 +594,7 @@ def crop(
         both) so box/label correspondence is preserved — see
         ``tests/datasets/test__torchvision.py::TestCropFunction``. This function wraps the native
         crop for image/box (via :func:`_apply_to_boxes`) /mask geometry and adds that annotation
-        bookkeeping on top.
+        bookkeeping on top, and by default takes the box of each instance that has a mask from its cropped mask.
 
     Args:
         image: Input image.
@@ -580,6 +603,7 @@ def crop(
         left: Crop left coordinate.
         height: Crop height.
         width: Crop width.
+        recompute_boxes_from_masks: Use tight mask bounds for surviving masks. Set to false to retain clipped boxes.
 
     Returns:
         Cropped image and target.
@@ -602,9 +626,37 @@ def crop(
             lambda boxes: functional.crop(boxes, top=top, left=left, height=height, width=width),
         )
         keep = (cropped[:, 2] > cropped[:, 0]) & (cropped[:, 3] > cropped[:, 1])
+        masks_cropped = False
+        if "masks" in target_out and target_out["masks"].shape[0] == keep.shape[0]:
+            # Drop ghost instances: a box clipped to a partly visible area whose mask lies fully outside the crop.
+            # Box-only instances (empty input mask) are kept.
+            in_masks = target_out["masks"]
+            out_masks = functional.crop(in_masks, top=top, left=left, height=height, width=width)
+            had_mask = in_masks.flatten(1).any(dim=1)
+            rows = out_masks.any(dim=2)
+            has_mask = rows.any(dim=1)
+            keep = keep & (~had_mask | has_mask)
+            if recompute_boxes_from_masks and height > 0 and width > 0:
+                # The clipped box can extend beyond a non-rectangular mask. Use the first and last foreground
+                # pixel along each axis and an exclusive upper edge.
+                cols = out_masks.any(dim=1)
+                tight = torch.stack(
+                    [
+                        cols.int().argmax(dim=1),
+                        rows.int().argmax(dim=1),
+                        width - cols.flip(1).int().argmax(dim=1),
+                        height - rows.flip(1).int().argmax(dim=1),
+                    ],
+                    dim=1,
+                ).to(cropped.dtype)
+                cropped = torch.where((had_mask & has_mask)[:, None], tight, cropped)
+            target_out["masks"] = out_masks
+            masks_cropped = True
         boxes = cropped[keep]
         target_out = _filter_per_instance_fields(target_out, keep, boxes)
-    if "masks" in target_out:
+    else:
+        masks_cropped = False
+    if "masks" in target_out and not masks_cropped:
         target_out["masks"] = functional.crop(target_out["masks"], top=top, left=left, height=height, width=width)
     if "keypoints" in target_out:
         keypoints = target_out["keypoints"].clone()

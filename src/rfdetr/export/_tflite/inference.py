@@ -6,26 +6,41 @@
 """TFLite inference helpers for RF-DETR exported models.
 
 These functions handle interpreter creation, image preprocessing, and decoding of detection and segmentation-mask
-outputs without requiring PyTorch or the RF-DETR training stack: only ``tflite-runtime`` (or ``tensorflow``), ``numpy``,
-``supervision``, and ``Pillow`` are needed at inference time.
+outputs using ``tflite-runtime`` (or ``tensorflow``), ``numpy``, ``supervision``, and ``Pillow``, alongside the RF-DETR
+package dependencies.
 """
 
 from __future__ import annotations
 
 import contextlib
 import importlib
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image as PILImage
 from supervision import Detections
 
-from rfdetr.export._class_layout import _exclude_background_class
 from rfdetr.export._resize import _bilinear_resize_half_pixel
-from rfdetr.export._topk import _select_topk_multiclass
+from rfdetr.export._runtime.adapters import (
+    ExportRuntime,
+    _check_input_interface,
+    _check_output_interface,
+    _input_array,
+    _runtime_options,
+    _single_input,
+    _thread_count_option,
+)
+from rfdetr.export._runtime.decode import decode_detections
+from rfdetr.export._runtime.metadata import ExportMetadata
+from rfdetr.export._runtime.preprocess import preprocess_to_nchw
+from rfdetr.utilities.exif import exif_orientation, upright_image
 from rfdetr.utilities.logger import get_logger
+
+if TYPE_CHECKING:
+    from rfdetr.export._runtime.adapters import ExportRuntime
 
 logger = get_logger()
 
@@ -34,7 +49,7 @@ _IMAGENET_STD: list[float] = [0.229, 0.224, 0.225]
 _RANK4_OUTPUT_KINDS: tuple[str, ...] = ("masks", "keypoints")
 
 
-def _create_interpreter(model_path: str | Path) -> Any:
+def _create_interpreter(model_path: str | Path, num_threads: int | None = None) -> Any:
     """Load a TFLite model, allocate tensors, and log I/O shapes.
 
     Tries ``tflite_runtime`` first (lightweight; preferred on edge devices), then falls back to ``tensorflow.lite``
@@ -42,6 +57,7 @@ def _create_interpreter(model_path: str | Path) -> Any:
 
     Args:
         model_path: Path to the ``.tflite`` model file.
+        num_threads: CPU threads for the interpreter, or ``None`` for the interpreter's own default (one thread).
 
     Returns:
         An allocated TFLite interpreter ready for inference.
@@ -65,7 +81,8 @@ def _create_interpreter(model_path: str | Path) -> Any:
             "Install one: `pip install ai_edge_litert`  OR  `pip install tflite-runtime`"
         )
 
-    interp = _Interpreter(model_path=str(model_path))
+    interpreter_options = {} if num_threads is None else {"num_threads": num_threads}
+    interp = _Interpreter(model_path=str(model_path), **interpreter_options)
     interp.allocate_tensors()
     inp_det = interp.get_input_details()
     out_det = interp.get_output_details()
@@ -73,6 +90,60 @@ def _create_interpreter(model_path: str | Path) -> Any:
     for od in out_det:
         logger.debug("Output : %s  name=%s", od["shape"], od.get("name", "<unnamed>"))
     return interp
+
+
+def _run_interpreter_raw(
+    interp: Any, input_index: int, array: NDArray[Any]
+) -> tuple[list[dict[str, Any]], list[NDArray[Any]]]:
+    """Execute one interpreter batch and read each output once."""
+    detail = interp.get_input_details()[0]
+    if tuple(detail["shape"]) != tuple(array.shape):
+        signature = tuple(detail.get("shape_signature", detail["shape"]))
+        if len(signature) != 4 or any(size != -1 and size != actual for size, actual in zip(signature, array.shape)):
+            raise ValueError(f"TFLite input shape {tuple(array.shape)} is outside graph signature {signature}.")
+        interp.resize_tensor_input(input_index, array.shape, strict=True)
+        interp.allocate_tensors()
+    interp.set_tensor(input_index, array)
+    interp.invoke()
+    details = interp.get_output_details()
+    return details, [interp.get_tensor(item["index"]) for item in details]
+
+
+def load_export_runtime(path: Path, metadata: ExportMetadata, device: str, options: Mapping[str, Any]) -> ExportRuntime:
+    """Load a TFLite or LiteRT artifact through the shared interpreter; it reads the ``num_threads`` runtime option."""
+    format_name = "TFLite" if metadata.format.lower() == "tflite" else "LiteRT"
+    num_threads = _thread_count_option(format_name, _runtime_options(format_name, options, ("num_threads",)))
+    if device not in {"auto", "cpu"}:
+        raise ValueError("TFLite inference supports cpu or auto only.")
+
+    session = _create_interpreter(path, **({} if num_threads is None else {"num_threads": num_threads}))
+    input_info = _single_input("TFLite", session.get_input_details())
+    # The signature, not the current allocation, says which axes the graph can resize; -1 marks a dynamic axis.
+    signature = input_info.get("shape_signature", input_info["shape"])
+    _check_input_interface(
+        "TFLite",
+        metadata,
+        input_info.get("name", "") if isinstance(metadata.input_name, str) else None,
+        [None if int(size) == -1 else int(size) for size in signature],
+        input_info["dtype"],
+    )
+    _check_output_interface("TFLite", metadata, [detail.get("name") for detail in session.get_output_details()])
+
+    def execute(batch: Any) -> dict[str, Any] | list[Any]:
+        """Run one batch, using metadata to preserve output names when needed."""
+        details, raw = _run_interpreter_raw(session, input_info["index"], _input_array(batch, metadata))
+        if any(isinstance(key, str) for key in metadata.outputs.values()):
+            return {item["name"]: value for item, value in zip(details, raw)}
+        return raw
+
+    return ExportRuntime(
+        metadata.format.lower(),
+        metadata,
+        session=session,
+        device_policy="cpu",
+        execute=execute,
+        borrowed_outputs=False,
+    )
 
 
 def _decode_masks(mask_logits: NDArray[np.floating[Any]], out_size: tuple[int, int]) -> NDArray[np.bool_]:
@@ -117,16 +188,13 @@ def _decode_masks(mask_logits: NDArray[np.floating[Any]], out_size: tuple[int, i
     return resized > 0.0
 
 
-def _preprocess_image(
-    pil_img: PILImage.Image,
-    hw: tuple[int, int],
-    channels: int = 3,
-) -> NDArray[np.float32]:
+def _preprocess_image(pil_img: PILImage.Image, hw: tuple[int, int], channels: int = 3) -> NDArray[np.float32]:
     """Resize and ImageNet-normalise an image to match ``RFDETR.predict()``.
 
-    Uses ``torchvision.transforms.functional`` when importable for bit-exact parity, and falls back
-    to the pure-NumPy ``_bilinear_resize_half_pixel`` for torch-free deployments. Both paths resize
-    with predict()'s convention: bilinear, half-pixel centers, ``antialias=False``.
+    Thin NHWC adapter over :func:`~rfdetr.export._runtime.preprocess.preprocess_to_nchw`, which uses
+    ``torchvision.transforms.functional`` when importable for bit-exact parity and falls back to the pure-NumPy
+    ``_bilinear_resize_half_pixel`` for torch-free deployments. Both paths resize with predict()'s convention:
+    bilinear, half-pixel centers, ``antialias=False``.
 
     Args:
         pil_img: Source PIL image at native resolution.
@@ -142,37 +210,9 @@ def _preprocess_image(
         ``torchvision`` are importable.
     """
     height, width = hw
-    pil_mode = "L" if channels == 1 else "RGB"
-    pil_rgb = pil_img.convert(pil_mode)
-
-    with contextlib.suppress(ImportError):
-        # Match PyTorch.predict() exactly: torchvision to_tensor -> resize(antialias=False) -> normalize.
-        # antialias=False mirrors detr.py's predict(); torchvision's float-tensor default is True.
-        import torch
-        import torchvision.transforms.functional as _F  # noqa: N812
-
-        with torch.no_grad():
-            t = _F.to_tensor(pil_rgb)
-            t = _F.resize(t, list(hw), antialias=False)
-            mean_list = [_IMAGENET_MEAN[i % 3] for i in range(channels)]
-            std_list = [_IMAGENET_STD[i % 3] for i in range(channels)]
-            t = _F.normalize(t, mean_list, std_list)
-        nchw_float = np.asarray(t.unsqueeze(0).cpu().numpy(), dtype=np.float32)
-        # NCHW -> NHWC for the TFLite interpreter.
-        return np.asarray(nchw_float.transpose(0, 2, 3, 1), dtype=np.float32)
-
-    # Torch-free fallback: same antialias-free half-pixel bilinear as predict(), in NumPy.
-    # PIL resize is not an option here: both BILINEAR and BICUBIC apply an adaptive antialias
-    # filter when downscaling and diverge from predict() by up to ~1.7 in normalised space.
-    arr = np.asarray(pil_rgb, dtype=np.float32) / 255.0
-    if arr.ndim == 2:  # "L" -> (height, width); TFLite needs (height, width, 1).
-        arr = arr[:, :, np.newaxis]
-    arr = _bilinear_resize_half_pixel(arr.transpose(2, 0, 1), height, width).transpose(1, 2, 0)
-
-    mean = np.array([_IMAGENET_MEAN[i % 3] for i in range(channels)], dtype=np.float32)
-    std = np.array([_IMAGENET_STD[i % 3] for i in range(channels)], dtype=np.float32)
-
-    return np.asarray(((arr - mean) / std)[np.newaxis], dtype=np.float32)
+    nchw = preprocess_to_nchw(pil_img, height, width, channels)
+    # NCHW -> NHWC for the TFLite interpreter, which consumes the layout onnx2tf transposed to at export time.
+    return np.asarray(nchw.transpose(0, 2, 3, 1), dtype=np.float32)
 
 
 def _run_inference(
@@ -208,7 +248,8 @@ def _run_inference(
 
     Returns:
         A tuple of ``(detections, pil_img)`` where ``detections`` contains pixel-space ``xyxy`` boxes (and ``mask`` for
-        segmentation models) and ``pil_img`` is the original PIL image at its original resolution.
+        segmentation models) and ``pil_img`` is the decoded PIL image at its original resolution, upright for its EXIF
+        orientation, in the frame of the boxes.
 
     Raises:
         ValueError: If *rank4_output* is neither ``None`` nor one of ``"masks"``/``"keypoints"``, if the model's
@@ -219,7 +260,6 @@ def _run_inference(
         raise ValueError(f"rank4_output must be one of {_RANK4_OUTPUT_KINDS} or None; got {rank4_output!r}")
 
     inp_det = interp.get_input_details()
-    out_det = interp.get_output_details()
     _, height, width, channels = inp_det[0]["shape"]
 
     expected_dtype = np.float32
@@ -230,11 +270,11 @@ def _run_inference(
             "Export the model with float32 quantization or implement input quantization manually."
         )
 
-    with PILImage.open(image_path) as pil_img:
+    with PILImage.open(image_path) as opened:
+        pil_img = upright_image(opened, exif_orientation(opened))
         inp_tensor = _preprocess_image(pil_img, (int(height), int(width)), int(channels))
 
-    interp.set_tensor(inp_det[0]["index"], inp_tensor)
-    interp.invoke()
+    out_det, raw_outputs = _run_interpreter_raw(interp, inp_det[0]["index"], inp_tensor)
 
     # RF-DETR ONNX output names: "dets" = pred_boxes, "labels" = pred_logits.
     # Match by name so the code is robust to onnx2tf output reordering.
@@ -269,7 +309,7 @@ def _run_inference(
                 f"last dim == 4 (boxes) and one rank-3 tensor with last dim != 4 (logits). "
                 f"Available output shapes: {available_shapes}"
             )
-    boxes_cwh = interp.get_tensor(out_det[boxes_idx]["index"])[0]  # (Q, 4) normalized cxcywh
+    boxes_cwh = raw_outputs[boxes_idx][0]  # (Q, 4) normalized cxcywh
 
     # Sanity-check: normalized cxcywh boxes must be in [0, 1].  When num_classes==3
     # the logits tensor also has last-dim 4, making shape-based and positional matching
@@ -283,50 +323,23 @@ def _run_inference(
             "Box tensor max=%.2f exceeds [0,1] — swapping boxes/logits assignment "
             "(num_classes==%d likely caused ambiguous positional fallback).",
             float(boxes_cwh.max()),
-            interp.get_tensor(out_det[logits_idx]["index"]).shape[-1] - 1,
+            raw_outputs[logits_idx].shape[-1] - 1,
         )
         boxes_idx, logits_idx = logits_idx, boxes_idx
-        boxes_cwh = interp.get_tensor(out_det[boxes_idx]["index"])[0]
+        boxes_cwh = raw_outputs[boxes_idx][0]
 
     # Background placement is checkpoint-dependent and cannot be inferred from the tensor width alone.
-    logits = interp.get_tensor(out_det[logits_idx]["index"])[0]
+    logits = raw_outputs[logits_idx][0]
 
-    # RF-DETR uses per-class sigmoid (not softmax) — mirrors PostProcess.forward in postprocess.py.
-    if logits.size:
-        logger.debug(
-            "Logits stats: shape=%s min=%.3f max=%.3f mean=%.3f",
-            logits.shape,
-            float(logits.min()),
-            float(logits.max()),
-            float(logits.mean()),
-        )
-    else:
-        logger.debug("Logits stats: empty shape=%s", logits.shape)
-    one = np.asarray(1, dtype=logits.dtype)
-    scores_all = one / (one + np.exp(-logits.clip(-88, 88)))
-    scores_all, class_ids = _exclude_background_class(scores_all, background_class_id)
-    # Flatten (Q, C) to Q*C query/class pairs and take the top-scoring ones before thresholding —
-    # mirrors PostProcess._select_topk. A per-query argmax (the previous approach) keeps at most
-    # one class per query, silently dropping legitimate detections whenever a query scores above
-    # threshold on more than one class; see _topk.py for why that happens routinely here.
-    selection_cap = logits.shape[0] if num_select is None else num_select
-    scores, cls, query_idx = _select_topk_multiclass(scores_all, threshold, num_select=selection_cap)
-    cls = class_ids[cls]
-    if scores_all.size:
-        logger.debug(
-            "Scores stats: min=%.3f max=%.3f — detections above threshold %.2f: %d",
-            float(scores_all.min()),
-            float(scores_all.max()),
-            threshold,
-            int(scores.shape[0]),
-        )
-    else:
-        logger.debug("Scores stats: empty — detections above threshold %.2f: %d", threshold, int(scores.shape[0]))
-
-    cx, cy, bw, bh = boxes_cwh[query_idx].T
-    ow, oh = pil_img.size
-    xyxy = np.stack([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2], axis=1)
-    xyxy *= np.array([ow, oh, ow, oh], dtype=np.float32)
+    decoded = decode_detections(
+        boxes_cwh,
+        logits,
+        pil_img.size,
+        threshold=threshold,
+        num_select=num_select,
+        background_class_id=background_class_id,
+    )
+    query_idx = decoded.query_index
 
     # Segmentation exports add a rank-4 mask output; decode it when present. Keypoint exports add a rank-4
     # output too (pred_keypoints), and the ONNX output names rarely survive the conversion, so an anonymous
@@ -350,11 +363,13 @@ def _run_inference(
             )
     masks = None
     if mask_idx is not None and query_idx.shape[0] > 0:
-        raw_masks = interp.get_tensor(out_det[mask_idx]["index"])[0]  # (Q, Hm, Wm)
+        raw_masks = raw_outputs[mask_idx][0]  # (Q, Hm, Wm)
         # Fancy-index by query_idx, NOT a boolean mask: a query can now contribute more than one
         # detection (see _select_topk_multiclass), so its mask must be gathered once per detection,
         # repeats included, rather than once per unique query.
-        masks = _decode_masks(raw_masks[query_idx], (ow, oh))
+        masks = _decode_masks(raw_masks[query_idx], pil_img.size)
 
-    detections = Detections(xyxy=xyxy, confidence=scores, class_id=cls.astype(int), mask=masks)
+    detections = Detections(
+        xyxy=decoded.xyxy, confidence=decoded.confidence, class_id=decoded.class_id.astype(int), mask=masks
+    )
     return detections, pil_img

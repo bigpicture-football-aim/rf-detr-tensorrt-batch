@@ -6,7 +6,7 @@ name: XLA tests Workflow
 # without a TPU. Real-TPU-only concerns (MXU/TFLOPS, bf16-MXU convergence parity) stay on Colab/Kaggle.
 #
 # torch_xla ships Linux x86_64 wheels only -> ubuntu runner. Its _XLAC extension is ABI-locked to
-# ONE torch minor, and torch_xla's latest (2.9) lags torch's latest in [2.2,3.0) (2.13) — so letting
+# ONE torch minor, and torch_xla's latest (2.9) lags the latest torch release — so letting
 # both float does NOT align them; the mismatch surfaces as an `undefined symbol` ImportError on
 # `import torch_xla`. We pin torch to torch_xla's minor (torch==2.9.* <-> torch_xla 2.9); uv then
 # resolves torchvision to the matching minor. Bump both together when a newer torch_xla ships.
@@ -45,10 +45,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 📥 Checkout the repository
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: 🐍 Install uv and set Python version 3.11
-        uses: astral-sh/setup-uv@61cb8a9741eeb8a550a1b8544337180c0fc8476b # v7.2.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.9.26"
           python-version: "3.11"
@@ -95,6 +95,11 @@ jobs:
           device = xm.xla_device()
           print("torch", torch.__version__, "| torch_xla", torch_xla.__version__, "| device", device)
           assert str(device).startswith("xla"), f"expected an xla device, got {device!r}"
+
+      - name: 📦 Restore shared model weights
+        uses: ./.github/actions/cache-model-weights
+        with:
+          save: "false"
 
       - name: 🧪 Run the XLA-marked Tests
         run: |

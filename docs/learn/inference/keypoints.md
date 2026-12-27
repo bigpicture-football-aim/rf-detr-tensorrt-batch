@@ -1,0 +1,178 @@
+---
+description: Run RF-DETR keypoint detection on images, video, and streams. COCO-pretrained preview model predicts 17 person keypoints with 71.8 AP at 9.7 ms on NVIDIA T4.
+---
+
+# Run an RF-DETR Keypoint Model
+
+RF-DETR Keypoint is a real-time transformer architecture for keypoint detection, built on a DINOv2 vision transformer backbone. The preview model is pretrained on the Microsoft COCO dataset and predicts 17 body keypoints per detected person.
+
+![People walking on a bridge with RF-DETR keypoint skeleton overlays and bounding boxes](../../assets/keypoints/bridge-1.jpg)
+
+!!! note "Preview model"
+
+    `RFDETRKeypointPreview` is an early-access release. Fine-tuning on custom keypoint datasets is the primary intended use case. See [Keypoint Preview Parameters](../train/training-parameters.md#keypoint-preview-parameters) for training configuration. API surface and checkpoint weights may change before the stable release.
+
+## Pre-trained Checkpoints
+
+RF-DETR Keypoint outperforms YOLO26-pose X and YOLO11-pose X at comparable latency on MS COCO; the chart and the official numbers are on the [Benchmarks](../benchmarks.md#keypoints) page.
+
+![RF-DETR Keypoint mAP vs latency chart comparing against YOLO26-pose and YOLO11-pose on MS COCO](../../assets/benchmark-keypoints.svg){ width=560 }
+
+<!-- COPIES: the three AP columns come from the results table of docs/cookbooks/coco-accuracy.ipynb (one run, provenance in the note below); params and resolution repeat the Keypoints table of docs/learn/benchmarks.md. -->
+
+|       Model        | PyTorch FP32 keypoint AP<sub>50:95</sub> | TensorRT FP16 keypoint AP<sub>50:95</sub> | TensorRT INT8 keypoint AP<sub>50:95</sub> | Params (M) | Resolution |  License   |
+| :----------------: | :--------------------------------------: | :---------------------------------------: | :---------------------------------------: | :--------: | :--------: | :--------: |
+| Keypoint (Preview) |                   71.8                   |                   71.7                    |                   71.1                    |    40.7    |  576x576   | Apache 2.0 |
+
+> Keypoint AP is OKS-based, with the standard COCO 17-keypoint sigmas, on COCO val2017 person keypoints.
+
+--8<-- "docs/snippets/reproduced-coco-ap.md"
+
+## Speed on Your Hardware
+
+<a id="fastest-configuration-on-nvidia-gpus"></a><a id="fastest-configuration-on-apple-silicon"></a><a id="fastest-configuration-on-an-x86-cpu"></a>
+
+End-to-end latency of every size is on the Speed / Latency pages for [NVIDIA GPUs](../speed/nvidia-gpu.md#keypoints), [Apple Silicon](../speed/apple-silicon.md#keypoints) and an [x86 CPU](../speed/x86-cpu.md#keypoints). [How the numbers were measured](../speed/index.md). The [latency cookbook](../../../cookbooks/measure-latency/) finds the fastest configuration on your own hardware.
+
+--8<-- "docs/snippets/license-yolo-note.md"
+
+## Run on an Image
+
+Perform inference on an image using the `rfdetr` package. `model.predict()` returns an [`sv.KeyPoints`](https://supervision.roboflow.com/latest/keypoint/core/) object containing skeleton coordinates and per-keypoint confidence scores for each detected person.
+
+=== "rfdetr"
+
+    ```python
+    import supervision as sv
+    from rfdetr import RFDETRKeypointPreview
+
+    model = RFDETRKeypointPreview()
+
+    key_points = model.predict("/path/to/image.jpg", threshold=0.5)
+
+    if len(key_points):
+        image_rgb = key_points.data["source_image"][0]
+        annotated_image = sv.VertexAnnotator().annotate(image_rgb, key_points)
+    ```
+
+![People walking on a bridge — RF-DETR keypoint skeleton visualization without bounding boxes](../../assets/keypoints/bridge-2.jpg)
+
+## Understanding the Output
+
+`model.predict()` returns an `sv.KeyPoints` object. The fields most commonly used downstream:
+
+| Field                             | Shape          | Description                                                                                                                                                                                             |
+| --------------------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `key_points.xy`                   | `(N, K, 2)`    | Pixel coordinates of each keypoint per detected instance                                                                                                                                                |
+| `key_points.keypoint_confidence`  | `(N, K)`       | Per-keypoint findability score; use to filter low-confidence points                                                                                                                                     |
+| `key_points.detection_confidence` | `(N,)`         | Per-instance detection score; this is what `threshold` filters on. For keypoint models it includes the default uncertainty fusion term normalized to `[0, 1)`.                                          |
+| `key_points.class_id`             | `(N,)`         | Model label ID for each detection. Numbering depends on the checkpoint; see the list below. Use `key_points.data["class_name"]` for name resolution rather than indexing your class list by `class_id`. |
+| `key_points.data["class_name"]`   | `(N,)`         | Class names resolved from `class_id`; prefer this over indexing a class-name list directly.                                                                                                             |
+| `key_points.data["xyxy"]`         | `(N, 4)`       | Bounding box for each detected instance in `[x1, y1, x2, y2]` format                                                                                                                                    |
+| `key_points.data["source_image"]` | list of arrays | Source frame stored once per detection; all N entries are the same array — use `[0]` to access it                                                                                                       |
+
+`class_id` numbering by checkpoint:
+
+- **COCO-pretrained checkpoints** use sparse COCO category IDs (1–90).
+- **Fine-tuned active-first keypoint checkpoints** use normal 0-based class IDs; in the one-class preview setup, `class_id=0` is the foreground class and `class_id=1`, which has no stored name, is `"__background__"`.
+- **Legacy background-first keypoint checkpoints** start foreground classes at slot 1. Slot 0 is `"__background__"` only when the checkpoint stores no name for it. A checkpoint with one name per slot reports the stored name, which can be empty or a real class.
+
+A stored name takes precedence over `"__background__"`, so filter detections by `key_points.data["class_name"]`, not by slot number.
+
+`K=17` for the pretrained COCO person-keypoint preview checkpoint. Fine-tuned checkpoints use the keypoint count from their dataset schema, so custom keypoint datasets can return any `K` supported by their COCO keypoint annotations.
+
+Keypoints with `visible=False` are skipped by supervision annotators. To hide low-confidence joints manually, threshold `key_points.keypoint_confidence` and set matching entries to `False` in `key_points.visible`.
+
+For fine-tuning on a custom keypoint dataset, see [Keypoint preview custom datasets](../train/index.md#keypoint-preview-custom-datasets).
+
+## Run on video, webcam, or RTSP stream
+
+!!! tip "Built-in video and stream sources"
+
+    `RFDETRInference(model).predict()` reads video files, video URLs, webcams, RTSP streams, and YouTube directly and can yield results lazily with `stream=True`. See [Videos and Streams](videos-and-streams.md). The example below keeps full control of decoding and display with OpenCV.
+
+This example uses OpenCV for decoding and display. Replace `<SOURCE_VIDEO_PATH>` with your video. For other sources, change what you pass to `cv2.VideoCapture`:
+
+- For a webcam, pass the camera index instead, usually `0` for the default camera.
+- For an RTSP stream, pass its URL, for example `"rtsp://<HOST>/<PATH>"`.
+
+The rest of the loop does not change. OpenCV is not part of the core install: the `stream` extra (`pip install "rfdetr[stream]"`) brings `opencv-python-headless`, which has no window support: `cv2.imshow` raises `cv2.error` there. To see the window, install a GUI build of OpenCV (`opencv-python`) in an environment without the headless build, or replace `cv2.imshow` and the entire `cv2.waitKey` block with `cv2.imwrite` or a `cv2.VideoWriter` that saves the frames. In that case keep `video_capture.release()` and remove `cv2.destroyAllWindows()`.
+
+```python
+import cv2
+import supervision as sv
+from rfdetr import RFDETRKeypointPreview
+
+model = RFDETRKeypointPreview()
+
+video_capture = cv2.VideoCapture("<SOURCE_VIDEO_PATH>")
+if not video_capture.isOpened():
+    raise RuntimeError("Failed to open video source: <SOURCE_VIDEO_PATH>")
+
+while True:
+    success, frame_bgr = video_capture.read()
+    if not success:
+        break
+
+    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    key_points = model.predict(frame_rgb, threshold=0.5)
+
+    annotated_frame = sv.VertexAnnotator().annotate(frame_bgr, key_points)
+
+    cv2.imshow("RF-DETR Keypoint Video", annotated_frame)
+    if cv2.waitKey(1) & 0xFF == ord("q"):
+        break
+
+video_capture.release()
+cv2.destroyAllWindows()
+```
+
+## Visualization
+
+`supervision` provides several keypoint annotators. Choose based on what you want to draw. Each example below uses the `image` and `key_points` from this setup:
+
+```python
+from PIL import Image
+import supervision as sv
+from rfdetr import RFDETRKeypointPreview
+
+model = RFDETRKeypointPreview()
+image = Image.open("/path/to/image.jpg").convert("RGB")
+key_points = model.predict(image, threshold=0.5)
+```
+
+=== "EdgeAnnotator"
+
+    Draws skeleton edges (lines between connected joints). Edges where either endpoint has `visible=False` are skipped automatically.
+
+    ```python
+    annotated = sv.EdgeAnnotator().annotate(image.copy(), key_points)
+    ```
+
+=== "VertexAnnotator"
+
+    Draws a dot at each keypoint. Keypoints with `visible=False` are skipped automatically.
+
+    ```python
+    annotated = sv.VertexAnnotator().annotate(image.copy(), key_points)
+    ```
+
+=== "VertexEllipseAnnotator"
+
+    Draws covariance ellipses from `key_points.data["covariance"]`, which stores uncertainty per unit of normalized box area. To compare pixel errors across people of different sizes, multiply each covariance matrix by the person’s box area divided by the image area before drawing the ellipses.
+
+    ```python
+    annotated = sv.VertexEllipseAnnotator().annotate(image.copy(), key_points)
+    ```
+
+=== "VertexEllipseHaloAnnotator"
+
+    Draws the same covariance uncertainty with a soft halo for improved contrast on busy backgrounds.
+
+    ```python
+    annotated = sv.VertexEllipseHaloAnnotator().annotate(image.copy(), key_points)
+    ```
+
+## Further Reading
+
+[Where the Knees Are: How a Detection Transformer Reads Poses on a Street](https://pub.towardsai.net/where-the-knees-are-how-a-detection-transformer-reads-poses-on-a-street-de2baccd3a96) is an illustrated, nine-step article on how each query carries its own joints, how each joint reports its uncertainty, and how to choose OKS sigma values when you fine-tune on your own skeleton. For the same mechanics in these docs, see [How It Works](../how-it-works.md).

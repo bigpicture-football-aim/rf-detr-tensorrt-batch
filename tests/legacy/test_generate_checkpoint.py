@@ -46,17 +46,18 @@ class TestIsTransientNetworkError:
     real errors.
     """
 
-    def test_detects_request_exception_directly(self) -> None:
-        """A bare requests.exceptions.RequestException is recognized as transient."""
-        assert _is_transient_network_error(requests.exceptions.ConnectionError("refused")) is True
-
-    def test_detects_timeout_error(self) -> None:
-        """A bare (non-requests) TimeoutError is recognized as transient."""
-        assert _is_transient_network_error(TimeoutError("timed out")) is True
-
-    def test_detects_connection_error(self) -> None:
-        """A bare (non-requests) ConnectionError is recognized as transient."""
-        assert _is_transient_network_error(ConnectionError("connection reset")) is True
+    @pytest.mark.parametrize(
+        ("error", "transient"),
+        [
+            pytest.param(requests.exceptions.ConnectionError("refused"), True, id="requests-exception"),
+            pytest.param(TimeoutError("timed out"), True, id="timeout-error"),
+            pytest.param(ConnectionError("connection reset"), True, id="connection-error"),
+            pytest.param(ValueError("bad value"), False, id="non-network-error"),
+        ],
+    )
+    def test_classifies_unwrapped_exception(self, error: Exception, transient: bool) -> None:
+        """A bare requests, timeout or connection error is transient; a plain unrelated exception is not."""
+        assert _is_transient_network_error(error) is transient
 
     def test_detects_network_error_wrapped_via_cause(self) -> None:
         """A network error re-raised with `raise ...
@@ -87,10 +88,6 @@ class TestIsTransientNetworkError:
         exc.__cause__ = exc
         assert _is_transient_network_error(exc) is False
 
-    def test_returns_false_for_plain_non_network_error(self) -> None:
-        """A plain, unrelated exception is not misclassified as transient."""
-        assert _is_transient_network_error(ValueError("bad value")) is False
-
 
 # ---------------------------------------------------------------------------
 # main()
@@ -100,16 +97,13 @@ class TestIsTransientNetworkError:
 class TestMain:
     """Unit tests for main() — CLI entry-point exit-code behavior on TransientFetchError."""
 
+    @patch("tests.legacy.generate_checkpoint.generate_checkpoint", side_effect=TransientFetchError("network down"))
     def test_exits_with_ex_tempfail_on_transient_fetch_error(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, _mock_generate: MagicMock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Main() exits with the POSIX temporary-failure code on TransientFetchError."""
         monkeypatch.setattr(
             sys, "argv", ["generate_checkpoint.py", "--output", str(tmp_path / "out.pth"), "--use-pretrained"]
-        )
-        monkeypatch.setattr(
-            "tests.legacy.generate_checkpoint.generate_checkpoint",
-            MagicMock(side_effect=TransientFetchError("network down")),
         )
 
         with pytest.raises(SystemExit) as exc_info:
@@ -224,19 +218,17 @@ class TestGetStateDict:
 class TestGetPatchSize:
     """Unit tests for _get_patch_size — reads patch_size from rfdetr facade."""
 
-    def test_reads_model_config_patch_size(self) -> None:
-        """Returns patch_size from model.model_config.patch_size when present."""
-        model = SimpleNamespace(model_config=SimpleNamespace(patch_size=32))
-        assert _get_patch_size(model) == 32
-
-    def test_falls_back_to_config_patch_size(self) -> None:
-        """Falls back to model.config.patch_size when model_config is absent."""
-        model = SimpleNamespace(config=SimpleNamespace(patch_size=14))
-        assert _get_patch_size(model) == 14
-
-    def test_defaults_to_16_when_no_patch_size_found(self) -> None:
-        """Returns the hard-coded default of 16 when no attribute path resolves."""
-        assert _get_patch_size(object()) == 16
+    @pytest.mark.parametrize(
+        ("model", "patch_size"),
+        [
+            pytest.param(SimpleNamespace(model_config=SimpleNamespace(patch_size=32)), 32, id="model-config"),
+            pytest.param(SimpleNamespace(config=SimpleNamespace(patch_size=14)), 14, id="config-fallback"),
+            pytest.param(object(), 16, id="default"),
+        ],
+    )
+    def test_reads_patch_size_from_first_available_attribute(self, model: object, patch_size: int) -> None:
+        """model_config.patch_size wins, then config.patch_size when model_config is absent, else the default 16."""
+        assert _get_patch_size(model) == patch_size
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +239,7 @@ class TestGetPatchSize:
 class TestBuildModel:
     """Unit tests for _build_model — instantiates rfdetr model with fallback."""
 
-    def test_falls_through_to_rfdetr_base_when_preferred_missing(self) -> None:
+    def test_falls_through_to_rfdetr_base_when_preferred_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Falls back to RFDETRBase when the preferred class is absent.
 
         Simulates a release that ships RFDETRBase but not the caller's preferred class (e.g. RFDETRSmall added later).
@@ -257,41 +249,51 @@ class TestBuildModel:
         mock_base = MagicMock(return_value=fake_instance)
         fake_rfdetr.RFDETRBase = mock_base  # type: ignore[attr-defined]
 
-        with patch.dict(sys.modules, {"rfdetr": fake_rfdetr}):
-            result = _build_model("NonExistentClass", num_classes=2, device="cpu")
+        monkeypatch.setitem(sys.modules, "rfdetr", fake_rfdetr)
+
+        result = _build_model("NonExistentClass", num_classes=2, device="cpu")
 
         mock_base.assert_called_once_with(pretrain_weights=None, num_classes=2, device="cpu")
         assert result is fake_instance
 
-    def test_raises_when_all_candidate_classes_missing(self) -> None:
+    def test_raises_when_all_candidate_classes_missing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """RuntimeError when neither preferred class, RFDETRBase, nor RFDETR available."""
         fake_rfdetr = types.ModuleType("rfdetr")
 
-        with patch.dict(sys.modules, {"rfdetr": fake_rfdetr}):
-            with pytest.raises(RuntimeError, match="Could not instantiate"):
-                _build_model("NonExistentClass", num_classes=2, device="cpu")
+        monkeypatch.setitem(sys.modules, "rfdetr", fake_rfdetr)
 
-    def test_raises_transient_fetch_error_when_every_candidate_fails_with_network_error(self) -> None:
+        with pytest.raises(RuntimeError) as exc_info:
+            _build_model("NonExistentClass", num_classes=2, device="cpu")
+
+        assert "Could not instantiate" in str(exc_info.value)
+
+    def test_raises_transient_fetch_error_when_every_candidate_fails_with_network_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """TransientFetchError (not plain RuntimeError) when every candidate fails on a network-shaped error."""
         fake_rfdetr = types.ModuleType("rfdetr")
         fake_rfdetr.RFDETRSmall = MagicMock(side_effect=requests.exceptions.ConnectionError("refused"))  # type: ignore[attr-defined]
         fake_rfdetr.RFDETRBase = MagicMock(side_effect=TimeoutError("timed out"))  # type: ignore[attr-defined]
         fake_rfdetr.RFDETR = MagicMock(side_effect=requests.exceptions.Timeout("slow"))  # type: ignore[attr-defined]
 
-        with patch.dict(sys.modules, {"rfdetr": fake_rfdetr}):
-            with pytest.raises(TransientFetchError):
-                _build_model("RFDETRSmall", num_classes=2, device="cpu")
+        monkeypatch.setitem(sys.modules, "rfdetr", fake_rfdetr)
 
-    def test_raises_plain_runtime_error_when_a_candidate_fails_with_non_network_error(self) -> None:
+        with pytest.raises(TransientFetchError):
+            _build_model("RFDETRSmall", num_classes=2, device="cpu")
+
+    def test_raises_plain_runtime_error_when_a_candidate_fails_with_non_network_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Plain RuntimeError (not TransientFetchError) when at least one failure is not network-shaped."""
         fake_rfdetr = types.ModuleType("rfdetr")
         fake_rfdetr.RFDETRSmall = MagicMock(side_effect=requests.exceptions.ConnectionError("refused"))  # type: ignore[attr-defined]
         fake_rfdetr.RFDETRBase = MagicMock(side_effect=ValueError("bad config"))  # type: ignore[attr-defined]
         fake_rfdetr.RFDETR = MagicMock(side_effect=requests.exceptions.Timeout("slow"))  # type: ignore[attr-defined]
 
-        with patch.dict(sys.modules, {"rfdetr": fake_rfdetr}):
-            with pytest.raises(RuntimeError) as exc_info:
-                _build_model("RFDETRSmall", num_classes=2, device="cpu")
+        monkeypatch.setitem(sys.modules, "rfdetr", fake_rfdetr)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            _build_model("RFDETRSmall", num_classes=2, device="cpu")
 
         assert not isinstance(exc_info.value, TransientFetchError)
 

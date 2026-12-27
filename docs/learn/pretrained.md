@@ -1,165 +1,86 @@
 ---
-description: Run pre-trained RF-DETR models (Nano to 2XLarge) on images, video, webcam, and RTSP streams. COCO-trained with real-time DINOv2 backbone.
+description: Choose and run COCO-pretrained RF-DETR models for detection (Atto to 2XLarge), instance segmentation (Nano to 2XLarge), and keypoints (preview) with the rfdetr package.
 ---
 
-You can run any of the four supported RF-DETR base models -- Nano, Small, Medium, Large -- with [Inference](https://github.com/roboflow/inference), an open source computer vision inference server. The base models are trained on the [Microsoft COCO dataset](https://universe.roboflow.com/microsoft/coco). XLarge and 2XLarge detection models are also available via `pip install rfdetr[plus]` and are provided under the PML 1.0 license.
+# Pretrained Models
 
-=== "Run on an Image"
+RF-DETR ships COCO-pretrained checkpoints for object detection, instance segmentation, and keypoint detection (preview). The weights download automatically the first time you create a model, so a pretrained model runs without any training.
 
-    To run RF-DETR on an image, use the following code:
+--8<-- "docs/snippets/license-rfdetr.md"
 
-    ```python
-    import os
-    import supervision as sv
-    from inference import get_model
-    from PIL import Image
-    from io import BytesIO
-    import requests
+## Choose a model
 
-    url = "https://media.roboflow.com/dog.jpeg"
-    image = Image.open(BytesIO(requests.get(url).content))
+| Task                  | Model classes                                   | Predicts            | Details                                                                       |
+| --------------------- | ----------------------------------------------- | ------------------- | ----------------------------------------------------------------------------- |
+| Object detection      | `RFDETRAtto` to `RFDETR2XLarge` (9 sizes)       | 80 COCO classes     | [Detection checkpoints](inference/detection.md#pre-trained-checkpoints)       |
+| Instance segmentation | `RFDETRSegNano` to `RFDETRSeg2XLarge` (6 sizes) | 80 COCO classes     | [Segmentation checkpoints](inference/segmentation.md#pre-trained-checkpoints) |
+| Keypoint detection    | `RFDETRKeypointPreview`                         | 17 person keypoints | [Keypoint checkpoint](inference/keypoints.md#pre-trained-checkpoints)         |
 
-    model = get_model("rfdetr-large")
+`RFDETRSmall` is a good default for detection. Larger sizes are more accurate and slower; compare them on the [Benchmarks](benchmarks.md) page.
 
-    predictions = model.infer(image, confidence=0.5)[0]
+Use the [COCO accuracy cookbook](../../cookbooks/coco-accuracy/) to reproduce the COCO accuracy of every checkpoint on your own hardware. Atto, Femto, Pico, XLarge and 2XLarge detection require the Plus extension. Atto, Femto and Pico need version 1.2.0 or later. Install with `pip install "rfdetr[plus]" "rfdetr_plus>=1.2.0"`.
 
-    detections = sv.Detections.from_inference(predictions)
+## Run on an image
 
-    labels = [prediction.class_name for prediction in predictions.predictions]
+```python
+import supervision as sv
+from rfdetr import RFDETRSmall
 
-    annotated_image = image.copy()
-    annotated_image = sv.BoxAnnotator().annotate(annotated_image, detections)
-    annotated_image = sv.LabelAnnotator().annotate(annotated_image, detections, labels)
+model = RFDETRSmall()
+detections = model.predict("https://media.roboflow.com/dog.jpeg", threshold=0.5)
 
-    sv.plot_image(annotated_image)
-    ```
+labels = list(detections.data["class_name"])
+annotated_image = sv.BoxAnnotator().annotate(detections.metadata["source_image"].copy(), detections)
+annotated_image = sv.LabelAnnotator().annotate(annotated_image, detections, labels)
 
-    Above, replace the image URL with any image you want to use with the model.
+sv.plot_image(annotated_image)
+```
 
-    Here are the results from the code above:
+`predict()` accepts:
 
-    <figure markdown="span">
-    ![](https://media.roboflow.com/rfdetr-docs/annotated_image_base.jpg){ width=300 }
-    <figcaption>RF-DETR Base predictions</figcaption>
-    </figure>
+- RGB PIL images and NumPy arrays
+- normalized CHW tensors and normalized BCHW tensor batches
+- image paths, HTTP image URLs, `pathlib.Path` objects, and `os.PathLike` objects
 
-=== "Run on a Video File"
+An extensionless HTTP URL is treated as an image URL.
 
-    To run RF-DETR on a video file, use the following code:
+What `predict()` returns depends on the input:
 
-    ```python
-    import supervision as sv
-    from rfdetr import RFDETRMedium
-    from rfdetr.assets.coco_classes import COCO_CLASSES
+- One image returns one `sv.Detections` or `sv.KeyPoints` object.
+- An iterable of images, such as a list, tuple, or generator, returns a list of results from one batched forward pass.
+- A BCHW tensor returns one result per image.
 
-    model = RFDETRMedium()
+## Run on videos and streams
 
+The model's `predict()` handles images only. Use `RFDETRInference` for videos, folders, globs, manifests, cameras, network streams, and lazy results. `RFDETRInference(model)` borrows a loaded model without copying its weights. It also loads checkpoints and exported models, and accepts every image input above.
 
-    def callback(frame, index):
-        detections = model.predict(frame[:, :, ::-1], threshold=0.5)
+```python
+from rfdetr import RFDETRInference, RFDETRSmall
 
-        labels = [
-            f"{COCO_CLASSES[class_id]} {confidence:.2f}"
-            for class_id, confidence in zip(detections.class_id, detections.confidence)
-        ]
+predictor = RFDETRInference(RFDETRSmall())
 
-        annotated_frame = frame.copy()
-        annotated_frame = sv.BoxAnnotator().annotate(annotated_frame, detections)
-        annotated_frame = sv.LabelAnnotator().annotate(annotated_frame, detections, labels)
-        return annotated_frame
+results = predictor.predict("<SOURCE_VIDEO_PATH>", threshold=0.5, stream=True)
+try:
+    for frame_index, detections in enumerate(results):
+        print(frame_index, len(detections))
+finally:
+    results.close()
+```
 
+Video, camera, and network stream sources need `pip install "rfdetr[stream]"`. See [Videos and Streams](inference/videos-and-streams.md) for webcams, RTSP streams, YouTube, folders, and annotated video output.
 
-    sv.process_video(
-        source_path="<SOURCE_VIDEO_PATH>",
-        target_path="<TARGET_VIDEO_PATH>",
-        callback=callback,
-    )
-    ```
+## Include source images
 
-    Above, set your `SOURCE_VIDEO_PATH` and `TARGET_VIDEO_PATH` to the directories of the video you want to process and where you want to save the results from inference, respectively.
+`include_source_image=True` by default. Where the source image is stored depends on the result type:
 
-=== "Run on a Webcam Stream"
+- `sv.Detections` stores it in metadata.
+- `sv.KeyPoints` stores it in each object's data.
 
-    To run RF-DETR on a webcam input, use the following code:
+RF-DETR copies source images for result storage. It converts them to `uint8` RGB arrays. Set `include_source_image=False` to omit source images.
 
-    ```python
-    import cv2
-    import supervision as sv
-    from rfdetr import RFDETRMedium
-    from rfdetr.assets.coco_classes import COCO_CLASSES
-
-    model = RFDETRMedium()
-
-    cap = cv2.VideoCapture(0)
-    while True:
-        success, frame = cap.read()
-        if not success:
-            break
-
-        detections = model.predict(frame[:, :, ::-1], threshold=0.5)
-
-        labels = [
-            f"{COCO_CLASSES[class_id]} {confidence:.2f}"
-            for class_id, confidence in zip(detections.class_id, detections.confidence)
-        ]
-
-        annotated_frame = frame.copy()
-        annotated_frame = sv.BoxAnnotator().annotate(annotated_frame, detections)
-        annotated_frame = sv.LabelAnnotator().annotate(annotated_frame, detections, labels)
-
-        cv2.imshow("Webcam", annotated_frame)
-
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-
-    cap.release()
-    cv2.destroyAllWindows()
-    ```
-
-=== "Run on an RTSP Stream"
-
-    To run RF-DETR on an RTSP (Real Time Streaming Protocol) stream, use the following code:
-
-    ```python
-    import cv2
-    import supervision as sv
-    from rfdetr import RFDETRMedium
-    from rfdetr.assets.coco_classes import COCO_CLASSES
-
-    model = RFDETRMedium()
-
-    cap = cv2.VideoCapture("<RTSP_STREAM_URL>")
-    while True:
-        success, frame = cap.read()
-        if not success:
-            break
-
-        detections = model.predict(frame[:, :, ::-1], threshold=0.5)
-
-        labels = [
-            f"{COCO_CLASSES[class_id]} {confidence:.2f}"
-            for class_id, confidence in zip(detections.class_id, detections.confidence)
-        ]
-
-        annotated_frame = frame.copy()
-        annotated_frame = sv.BoxAnnotator().annotate(annotated_frame, detections)
-        annotated_frame = sv.LabelAnnotator().annotate(annotated_frame, detections, labels)
-
-        cv2.imshow("RTSP Stream", annotated_frame)
-
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-
-    cap.release()
-    cv2.destroyAllWindows()
-    ```
-
-You can change the RF-DETR model that the code snippet above uses. To do so, update `rfdetr-small` to any of the following values:
-
-- `rfdetr-nano`
-- `rfdetr-small`
-- `rfdetr-medium`
-- `rfdetr-large`
+```python
+detections = model.predict("image.jpg", include_source_image=False)
+```
 
 ## Batch Inference
 
@@ -170,10 +91,9 @@ import io
 import requests
 import supervision as sv
 from PIL import Image
-from rfdetr import RFDETRMedium
-from rfdetr.assets.coco_classes import COCO_CLASSES
+from rfdetr import RFDETRSmall
 
-model = RFDETRMedium()
+model = RFDETRSmall()
 
 urls = [
     "https://media.roboflow.com/notebooks/examples/dog-2.jpeg",
@@ -186,8 +106,8 @@ detections_list = model.predict(images, threshold=0.5)
 
 for image, detections in zip(images, detections_list):
     labels = [
-        f"{COCO_CLASSES[class_id]} {confidence:.2f}"
-        for class_id, confidence in zip(detections.class_id, detections.confidence)
+        f"{class_name} {confidence:.2f}"
+        for class_name, confidence in zip(detections.data["class_name"], detections.confidence)
     ]
 
     annotated_image = image.copy()

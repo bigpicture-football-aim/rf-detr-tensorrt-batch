@@ -5,8 +5,11 @@
 # ------------------------------------------------------------------------
 """Optional Albumentations augmentation presets for RF-DETR training.
 
-RF-DETR's default training augmentation path is torchvision-native and does not require Albumentations. Importing and
-passing the presets in this module as ``aug_config`` uses the optional Albumentations integration; install it with
+The default ``augmentation_backend="cpu"`` prefers Albumentations, then Kornia when it is installed and CUDA is
+available, then torchvision. When Albumentations is selected, ``aug_config=None`` uses the default ``AUG_CONFIG``.
+Set ``augmentation_backend="torchvision"`` to pin the default pipeline for ``aug_config=None`` or ``{}``.
+An empty ``aug_config`` disables configured transforms and default flips while keeping the training resize.
+A non-empty config on the CPU path uses Albumentations. Install the optional backends with
 ``pip install 'rfdetr[augment]'``.
 
 Import a preset and pass it as ``aug_config`` to your training call:
@@ -14,9 +17,13 @@ Import a preset and pass it as ``aug_config`` to your training call:
 ```python
 from rfdetr.datasets.aug_configs import AUG_CONSERVATIVE, AUG_AGGRESSIVE, AUG_AERIAL, AUG_INDUSTRIAL
 
-model.train(dataset_dir="...", aug_config=AUG_CONSERVATIVE) model.train(dataset_dir="...", aug_config=AUG_AGGRESSIVE)
+model.train(dataset_dir="...", aug_config=AUG_CONSERVATIVE)
 
-# Disable all augmentations
+# Or the aggressive preset
+model.train(dataset_dir="...", aug_config=AUG_AGGRESSIVE)
+
+# Disable flips and Albumentations transforms. Multi-scale training and random cropping remain enabled by default.
+# Pass multi_scale=False and scale_jitter=False for one fixed resize.
 model.train(dataset_dir="...", aug_config={})
 
 # Fully custom
@@ -80,17 +87,18 @@ or torchvision defaults. Install it with ``pip install 'rfdetr[augment]'``.
 | ``HorizontalFlip`` | ``K.RandomHorizontalFlip`` | Direct |
 | ``VerticalFlip`` | ``K.RandomVerticalFlip`` | Direct |
 | ``Rotate`` | ``K.RandomRotation`` | ``limit`` may be scalar or tuple |
-| ``Affine`` | ``K.RandomAffine`` | ``translate_percent`` treated as fraction |
-| ``ColorJitter`` | ``K.ColorJiggle`` | Same multiplicative semantics |
+| ``Affine`` | ``K.RandomAffine`` / pixel translation | Pixel shifts or fractional translation; see below |
+| ``ColorJitter`` | ``K.ColorJitter`` | Albumentations default ranges; non-RGB inputs skip default saturation and hue |
 | ``ToGray`` | ``K.RandomGrayscale`` | Grayscale, 3 channels; only ``p`` honored, method/num_output_channels ignored |
-| ``RandomBrightnessContrast`` | ``K.ColorJiggle`` | ``brightness_limit`` / ``contrast_limit`` direct |
-| ``GaussianBlur`` | ``K.RandomGaussianBlur`` | ``blur_limit`` rounded up to odd; ``sigma`` mirrors Albumentations |
+| ``RandomBrightnessContrast`` | ``K.ColorJiggle`` | Pair endpoints are deltas. Brightness clips after sampling. |
+| ``GaussianBlur`` | ``K.RandomGaussianBlur`` | ``sigma_limit`` wins; auto kernel sizing follows Albumentations 2.x |
 | ``GaussNoise`` | ``K.RandomGaussianNoise`` | Upper bound of ``std_range`` used as fixed std |
 | ``Blur`` | ``K.RandomBoxBlur`` | Box blur; ``blur_limit`` rounded up to odd, pair collapses to its upper bound |
-| ``Sharpen`` | ``K.RandomSharpness`` | ``sharpness = 1.0 + alpha`` (1.0-pivoted); ``lightness``/``method`` ignored |
+| ``Sharpen`` | ``K.RandomSharpness`` | ``sharpness = 1 + 13 * alpha``; ``lightness``/``method`` ignored |
 | ``Equalize`` | ``K.RandomEqualize`` | Only ``p`` honored; ``mode``/``by_channels``/``mask`` ignored |
-| ``CLAHE`` | ``K.RandomClahe`` | ``clip_limit`` and ``tile_grid_size`` map directly |
+| ``CLAHE`` | ``K.RandomClahe`` | Scalar ``clip_limit=v`` -> ``(1, v)``; pairs and ``tile_grid_size`` pass through |
 | ``Perspective`` | ``K.RandomPerspective`` | Approximate; see the note below. ``keep_size=False`` raises |
+| ``ShiftScaleRotate`` | ``K.RandomAffine`` | Limits are deltas, not absolute ranges; see the note below |
 
 ``Perspective`` is the one entry in the table that is not a faithful mapping. Albumentations samples each
 corner offset from ``abs(N(0, scale))``, Kornia samples uniformly from ``distortion_scale``, so the two
@@ -101,9 +109,42 @@ config, not only for a range. ``keep_size=False`` raises rather than silently re
 ``mask_interpolation``, ``border_mode``, ``fill`` and ``fill_mask`` are ignored. Use the Albumentations
 backend when the exact Albumentations semantics matter.
 
+``ShiftScaleRotate`` maps onto the same ``K.RandomAffine`` as ``Affine``, which is what makes it safe here:
+it preserves the output resolution, so the padding-mask constraint that keeps the crops unsupported does not
+apply. Its limits are deltas rather than absolute ranges, so they are converted rather than forwarded.
+``scale_limit`` is biased by 1 in Albumentations, meaning it samples from ``(1 + low, 1 + high)``, so the
+default ``(-0.1, 0.1)`` is a scale between ``0.9`` and ``1.1``; that pivot is applied here. All three limits
+also read a scalar ``v`` as the symmetric ``(-v, v)``. ``shift_limit_x`` and ``shift_limit_y`` map onto
+Kornia's per-axis ``translate``; ``None`` uses the shared ``shift_limit``. Kornia can sample only symmetric shift
+ranges, so an asymmetric Albumentations pair such as ``(0.1, 0.2)`` becomes ``(-0.2, 0.2)`` and emits a warning.
+Use the Albumentations backend when that distribution must be preserved. ``interpolation``, ``border_mode``,
+``mask_interpolation``, ``fill``, ``fill_mask`` and ``rotate_method`` have no equivalent and are ignored with a warning.
+Note that
+Albumentations itself deprecates ``ShiftScaleRotate`` in favour of ``Affine``, which this backend already
+supports; new configs should prefer ``Affine``.
+
+``Affine(translate_px=...)`` accepts fixed offsets, inclusive ``(min, max)`` pairs, and per-axis ``x``/``y``
+mappings on Kornia; an offset may be any integer or an integral float such as ``4.0``. It applies whole-pixel
+shifts to images, boxes, instance masks and padding masks together. Options that cannot change a whole-pixel
+shift are accepted and have no effect: ``interpolation`` and ``mask_interpolation`` codes 0-4, ``keep_ratio``,
+``balanced_scale``, ``rotate_method``, a unit ``scale`` or zero ``shear``, and ``fill``/``fill_mask`` with a
+replicate border. Pipeline construction raises for nonzero rotation or shear, nonunit scale (a per-axis
+``scale``/``shear`` mapping's missing axis counts as ``1``, as on Albumentations, so ``shear={"x": 0}`` raises),
+``fit_output=True``, interpolation codes outside 0-4, border modes other than constant or replicate, a nonzero
+``fill``/``fill_mask`` with a constant border, the deprecated Albumentations 1.x aliases ``cval``, ``cval_mask``
+and ``mode`` (use ``fill``, ``fill_mask`` and ``border_mode``), and boolean, fractional, reversed or
+out-of-64-bit-range offsets. Use Albumentations for those combinations.
+The existing ``translate_percent`` mapping uses a size fraction; a scalar becomes a signed Kornia range instead
+of Albumentations' fixed positive shift and emits a warning. A scalar ``scale`` becomes ``(v, v)``.
+Use ``translate_percent={"x": (-0.1, 0.1), "y": (-0.2, 0.2)}`` for per-axis translation or
+``scale={"x": (0.9, 1.1), "y": (0.8, 1.2)}`` for per-axis scaling. A missing axis is left unchanged.
+With ``keep_ratio=True``, the resulting x and y scale ranges must match. Kornia widens asymmetric mapped
+translation ranges around zero and warns. It can retain fractional pixel offsets, while Albumentations
+truncates percentage shifts to integer pixels.
+
 Not yet supported on Kornia: ``HueSaturationValue`` (Albumentations shifts hue/saturation/value additively,
 Kornia's ``ColorJiggle`` scales them multiplicatively, so there is no faithful mapping), and the geometric
-group ``ShiftScaleRotate``, ``RandomCrop``, ``CenterCrop``, ``RandomResizedCrop``,
+group ``RandomCrop``, ``CenterCrop``, ``RandomResizedCrop``,
 ``ElasticTransform`` and ``GridDistortion``, whose CPU behavior is not faithfully mapped by the current
 Kornia pipeline. These still work on the Albumentations backend.
 

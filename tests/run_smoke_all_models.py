@@ -11,16 +11,21 @@ Validates: imports, download, MD5 hash, model instantiation, from_checkpoint rou
 checks.
 
 Usage:
-    python tests/run_smoke_all_models.py
+    python tests/run_smoke_all_models.py [--download-retries N]
 """
 
 import argparse
+import importlib.metadata
 import os
 import sys
 import tempfile
+import time
+from collections.abc import Callable
 from functools import partial
 
+import requests
 import torch
+from PIL import Image
 from tqdm.auto import tqdm
 
 import rfdetr as _rfdetr
@@ -38,11 +43,43 @@ from rfdetr import (
     RFDETRSmall,
 )
 
+
+def _plus_version_tuple() -> tuple[int, ...] | None:
+    """Return the installed ``rfdetr_plus`` release as an integer tuple, or ``None`` when it is not installed.
+
+    Examples:
+        >>> version = _plus_version_tuple()
+        >>> version is None or all(isinstance(part, int) for part in version)
+        True
+    """
+    try:
+        raw = importlib.metadata.version("rfdetr_plus")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    return tuple(int(part) for part in raw.split(".")[:2] if part.isdigit())
+
+
 try:
     from rfdetr import RFDETR2XLarge, RFDETRXLarge
 except ImportError:
+    if _plus_version_tuple() is not None:
+        raise
     RFDETR2XLarge = None
     RFDETRXLarge = None
+
+# rfdetr_plus 1.2.0 added the PE-Core-T models; the `rfdetr[plus]` floor still admits 1.1.x, which ships only the
+# XLarge models. A release that should have them must not skip them silently.
+_PE_MODELS_MIN_PLUS_VERSION = (1, 2)
+try:
+    from rfdetr import RFDETRAtto, RFDETRFemto, RFDETRPico
+except ImportError as ex:
+    _plus_version = _plus_version_tuple()
+    if _plus_version is not None and _plus_version >= _PE_MODELS_MIN_PLUS_VERSION:
+        raise
+    print(f"[SKIP] Atto/Femto/Pico (rfdetr_plus {_plus_version or 'not installed'}): {ex}")
+    RFDETRAtto = None
+    RFDETRFemto = None
+    RFDETRPico = None
 
 # Explicitly list all models to validate
 MODELS_TO_TEST = [
@@ -66,14 +103,17 @@ if RFDETRXLarge is not None:
     MODELS_TO_TEST.append(partial(RFDETRXLarge, accept_platform_model_license=True))
 if RFDETR2XLarge is not None:
     MODELS_TO_TEST.append(partial(RFDETR2XLarge, accept_platform_model_license=True))
+for _pe_model in (RFDETRAtto, RFDETRFemto, RFDETRPico):
+    if _pe_model is not None:
+        MODELS_TO_TEST.append(partial(_pe_model, accept_platform_model_license=True))
 
 # 1008 = LCM(12, 16) × 21: valid for all patch sizes (PE=63 for det ÷16,
 # PE=84 for seg ÷12). Each model is tested at its default resolution and at
 # 1008 (regression #1038).
 #
 # Note on Base: ``RFDETRBaseConfig.positional_encoding_size = 37`` is *not*
-# formula-derived (see test_load_pretrain_weights.py:TestLoadPretrainWeightsPEInterpolation
-# ::test_base_config_non_formula_pe_is_interpolated_from_smaller_checkpoint),
+# formula-derived (see tests/training/model/test_load_pretrain_weights.py
+# and TestLoadPretrainWeightsPEInterpolation::test_base_config_non_formula_pe_is_interpolated_from_smaller_checkpoint),
 # so this `÷16` description applies only to Nano/Small/Medium/Large.
 _CUSTOM_RESOLUTION = 1008
 
@@ -227,8 +267,60 @@ def _test_coco_class_name_mapping(model_instance: object) -> None:
     )
 
 
+# Failures a fresh attempt can fix: the connection never opened, stalled or broke mid-download. An HTTP error status,
+# an MD5 mismatch or a model bug is not listed and fails at once.
+_CONNECTION_ERRORS = (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError)
+_RETRY_DELAY_SECONDS = 5.0
+
+
+def _retry_on_connection_error(
+    build: Callable[[], object], name: str, retries: int, delay: float = _RETRY_DELAY_SECONDS
+) -> object:
+    """Call ``build``, trying again when the connection fails.
+
+    Args:
+        build: Zero-argument callable that may download weights.
+        name: Model name shown in the retry message.
+        retries: Extra attempts after the first one; ``0`` disables retrying.
+        delay: Seconds to wait before each new attempt.
+
+    Returns:
+        Whatever ``build`` returns.
+
+    Raises:
+        requests.RequestException: If the last attempt still fails to connect.
+
+    Examples:
+        >>> outcomes = [requests.ConnectionError("dropped"), "model"]
+        >>> def build():
+        ...     outcome = outcomes.pop(0)
+        ...     if isinstance(outcome, Exception):
+        ...         raise outcome
+        ...     return outcome
+        >>> _retry_on_connection_error(build, "nano", retries=2, delay=0)
+        [RETRY] nano 1/2 after connection failure: dropped
+        'model'
+    """
+    for attempt in range(1, retries + 1):
+        try:
+            return build()
+        except _CONNECTION_ERRORS as ex:
+            print(f"[RETRY] {name} {attempt}/{retries} after connection failure: {ex}", flush=True)
+            time.sleep(delay)
+    return build()
+
+
 def main() -> None:
     """Download, validate, instantiate all models, and test from_checkpoint round-trip."""
+    parser = argparse.ArgumentParser(description="Smoke-test every RF-DETR model.")
+    parser.add_argument(
+        "--download-retries",
+        type=int,
+        default=0,
+        help="Extra attempts for a model whose weight download hits a connection failure (default: 0).",
+    )
+    args = parser.parse_args()
+
     print("Model Instantiation & Download Validation\n")
 
     succeeded = 0
@@ -255,7 +347,9 @@ def main() -> None:
             pbar.set_description(f"Testing {model_name}")
             try:
                 # Instantiate model class - triggers download, MD5 validation, and loading
-                model_instance = actual_cls(**instantiate_kwargs)
+                model_instance = _retry_on_connection_error(
+                    partial(actual_cls, **instantiate_kwargs), model_name, args.download_retries
+                )
 
                 # Verify model was created
                 assert model_instance is not None, "Model instance is None"
@@ -270,6 +364,8 @@ def main() -> None:
                 # nano-sized pretrained COCO models at default resolution only.
                 if "nano" in base_name.lower() and res is None:
                     _test_coco_class_name_mapping(model_instance)
+                elif res is None and actual_cls in (RFDETRAtto, RFDETRFemto, RFDETRPico):
+                    model_instance.predict(Image.new("RGB", (640, 640), color=(128, 128, 128)))
 
                 succeeded += 1
             except Exception as ex:

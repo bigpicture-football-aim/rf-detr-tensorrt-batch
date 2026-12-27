@@ -5,8 +5,8 @@
 # ------------------------------------------------------------------------
 """Backend/format resolution and export-format dispatch helpers for :meth:`rfdetr.detr.RFDETR.export`.
 
-These are utility functions shared by the export CLI (:mod:`rfdetr.export.main`) and the public
-:meth:`rfdetr.detr.RFDETR.export` API — kept in their own module so ``main.py`` stays focused on CLI orchestration.
+These are utility functions shared by :meth:`rfdetr.detr.RFDETR.export` and the exporter classes — kept in their own
+module so neither the public entry point nor any one format package owns them.
 """
 
 from __future__ import annotations
@@ -14,18 +14,71 @@ from __future__ import annotations
 import importlib
 import sys
 import warnings
-from pathlib import Path
-from typing import Literal, cast
+from typing import Protocol, cast
 
-from torch import Tensor
+from torch import Tensor, nn
 
-from rfdetr.models.lwdetr import LWDETR
+from rfdetr.export.registry import REGISTRY
+from rfdetr.models.backbone.backbone import Backbone
 from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
 
-# Every format accepted by :meth:`rfdetr.detr.RFDETR.export`.
-_EXPORT_FORMATS: frozenset[str] = frozenset({"onnx", "tflite", "tensorrt", "executorch", "coreml"})
+
+class _ExportableModule(Protocol):
+    """Structural type for a module exposing a zero-arg export-mode switch.
+
+    Narrows the static type before calling ``.export()`` directly on an ``nn.Module`` -- ``nn.Module.__getattr__``'s
+    stub resolves that attribute access to ``Tensor | Module``, which mypy refuses to call (mirrors the ``cast(Backbone,
+    ...)`` precedent used for backbone-only export in :meth:`rfdetr.detr.RFDETR.export`).
+    """
+
+    def export(self) -> None: ...
+
+
+def _switch_to_export_mode(model: nn.Module) -> None:
+    """Switch *model* into its export-friendly forward, if it exposes one.
+
+    Shared by the ONNX exporter (``export_onnx``) and the ExecuTorch, CoreML, and OpenVINO dispatch
+    functions below, so every export path switches through one guarded choke point. A model without a
+    callable ``export`` attribute (e.g. a plain ``nn.Module`` in a unit test) is left untouched rather
+    than raising.
+
+    Switching a module that is already in export mode is a no-op here, because it is *not* a no-op in
+    the models: :meth:`rfdetr.models.lwdetr.LWDETR.export`,
+    :meth:`rfdetr.models.backbone.backbone.Backbone.export` and
+    :meth:`rfdetr.models.position_encoding.PositionEmbeddingSine.export` each stash
+    ``self._forward_origin = self.forward`` before swapping in ``forward_export``, so a second call
+    overwrites the saved original with the export forward and loses the real one for good.
+    (``DinoV2.export`` already guards itself; these three do not.) The guard lives here rather than in
+    the models so every export path shares one choke point.
+
+    Args:
+        model: The module to switch into export mode, if supported.
+    """
+    if getattr(model, "_export", False):
+        return
+    export_method = getattr(model, "export", None)
+    if callable(export_method):
+        cast(_ExportableModule, model).export()
+
+
+class _BackboneExport(nn.Module):
+    """Expose all feature projectors from a backbone already prepared for export."""
+
+    def __init__(self, backbone: Backbone) -> None:
+        super().__init__()
+        self.backbone = backbone
+
+    def forward(self, images: Tensor) -> list[Tensor]:
+        """Return primary feature levels followed by cross-attention levels, when present."""
+        features, _, cross_attn_features = self.backbone.forward_export(images)
+        return features if cross_attn_features is None else features + cross_attn_features
+
+
+# Every format accepted by :meth:`rfdetr.detr.RFDETR.export`, derived from the exporter registry so adding a
+# format stays a one-line data change there.
+_EXPORT_FORMATS: frozenset[str] = frozenset(REGISTRY)
 # The subset of :data:`_EXPORT_FORMATS` that specialize for a hardware backend, and so require a ``backend`` argument
 # (the rest are backend-agnostic).  The accepted backends per format, and the backends that further require a ``soc``,
 # are owned by the converter (``_VALID_BACKENDS`` / ``_SOC_BACKENDS``).
@@ -62,7 +115,7 @@ def _resolve_export_backend(format: str, backend: str | None, soc: str | None) -
         >>> _resolve_export_backend("onnx", None, None)
         (None, None)
     """
-    if format not in _EXPORT_FORMATS:
+    if not isinstance(format, str) or format not in _EXPORT_FORMATS:
         raise ValueError(f"Unsupported export format {format!r}. Choose from: {sorted(_EXPORT_FORMATS)}.")
 
     if format not in _BACKEND_FORMATS:
@@ -82,7 +135,7 @@ def _resolve_export_backend(format: str, backend: str | None, soc: str | None) -
     # format is primarily a data change (add entries below + update _EXPORT_FORMATS / _BACKEND_FORMATS), but also
     # requires a lazy import and an elif branch in export(). Imported lazily so that backend-agnostic exports never
     # pull in the (optional, heavy) executorch dependency.
-    from rfdetr.export._executorch.converter import SOC_BACKENDS, VALID_BACKENDS
+    from rfdetr.export._executorch.exporter import SOC_BACKENDS, VALID_BACKENDS
 
     accepted_backends: dict[str, frozenset[str]] = {"executorch": VALID_BACKENDS}
     soc_backends: dict[str, frozenset[str]] = {"executorch": SOC_BACKENDS}
@@ -108,6 +161,43 @@ def _resolve_export_backend(format: str, backend: str | None, soc: str | None) -
     if soc is None:
         raise ValueError(f"backend {backend!r} requires a valid soc, but none was provided.")
     return backend, soc
+
+
+def check_onnx_available(
+    install_hint: str = 'Install with: pip install "rfdetr[onnx]"', *, stage: str = "ONNX export"
+) -> None:
+    """Raise the install hint when ``onnx`` is missing.
+
+    ``torch.onnx.export`` needs ``onnx`` too, but reports it only once the whole trace has run, without the hint. The
+    TFLite and TensorRT exporters, which export through the ONNX stage, check it with this too, each naming its own
+    extra.
+
+    ``onnx`` is imported here rather than read from a module-level binding, which is fixed once first imported: a user
+    who installs it after a refused export and retries in the same process (a notebook) would otherwise be refused by
+    this check until they restart it. Only an ``onnx`` that is not installed gets the hint; an installed one that
+    fails to import (a broken native extension, say) raises its own error unchanged.
+
+    Args:
+        install_hint: The sentence that tells the user what to install. A format that exports through the ONNX stage
+            names its own extra, which installs ``onnx`` along with everything else the format needs.
+        stage: The export stage to name in the message. A caller exporting through the ONNX stage on the way to its
+            own format (TFLite, TensorRT) passes its own label so the message doesn't misname ONNX as the culprit.
+
+    Raises:
+        ImportError: If ``onnx`` is not installed, or, unchanged, if an installed ``onnx`` fails to import.
+    """
+    try:
+        importlib.import_module("onnx")
+    except ModuleNotFoundError as error:
+        if error.name != "onnx":
+            raise
+        raise ImportError(f"{stage} dependencies are missing (onnx). {install_hint}") from error
+
+
+#: Whether the onnx-before-TensorFlow import-order warning has already been logged in this process. The order it
+#: reports cannot be repaired once both libraries are loaded, so repeating it on every preload — up to four times in
+#: one TFLite export — only buries the first one.
+_ONNX_ORDER_WARNED = False
 
 
 def _onnx_imported_before_tensorflow() -> bool:
@@ -143,16 +233,19 @@ def preload_tensorflow_before_onnx() -> None:
 
     When ONNX wins that race, TensorFlow's executor blocks in ``absl::Notification::WaitForNotification()`` while
     restoring the SavedModel bundle and is never woken, hanging the export at 0% CPU with no traceback and no
-    ``.tflite``.  ``format="tflite"`` reaches ``onnx2tf`` only after a full ONNX export, so ONNX always wins unless
-    TensorFlow is preloaded here.  See https://github.com/roboflow/rf-detr/issues/1322 for the measured comparison.
+    ``.tflite``.  ``format="tflite"`` reaches ``onnx2tf``'s converter module (``onnx2tf.onnx2tf``) only after a full
+    ONNX export, so ONNX always wins unless TensorFlow is preloaded here.  See
+    https://github.com/roboflow/rf-detr/issues/1322 for the measured comparison.
 
     Importing ``onnx`` *after* TensorFlow is safe, so the warning below is keyed on the relative order of the two
-    imports (:func:`_onnx_imported_before_tensorflow`) rather than on ``onnx`` merely being imported.
+    imports (:func:`_onnx_imported_before_tensorflow`) rather than on ``onnx`` merely being imported.  A TFLite export
+    preloads several times, and the order it reports is the same every time, so the warning is logged once per process.
 
     Note:
         Does not re-import TensorFlow when it is already loaded, and stays silent when TensorFlow is not installed —
-        the actionable missing-dependency error is raised later, by
-        :func:`~rfdetr.export._tflite.converter._check_onnx2tf_available`.
+        on the export path, the actionable missing-dependency error is raised by
+        :meth:`~rfdetr.export._tflite.exporter.TFLiteExporter.check_dependencies`; a direct
+        :meth:`~rfdetr.export._tflite.exporter.TFLiteExporter.convert_onnx` call checks only ``onnx2tf``.
 
     Examples:
         >>> preload_tensorflow_before_onnx()  # returns when the top-level tensorflow package is unavailable
@@ -167,189 +260,12 @@ def preload_tensorflow_before_onnx() -> None:
                 raise
             return
 
-    if onnx_won_the_race:
+    global _ONNX_ORDER_WARNED
+    if onnx_won_the_race and not _ONNX_ORDER_WARNED:
+        _ONNX_ORDER_WARNED = True
         logger.warning(
             "onnx was imported before TensorFlow. Both statically link Abseil and export its symbols weakly, so "
             "TensorFlow can block forever while restoring the SavedModel bundle during TFLite conversion. That order "
             "cannot be repaired once both are loaded. If the export hangs with no output, import tensorflow before "
             "onnx or run the export in a fresh process."
         )
-
-
-def _export_executorch_format(
-    model: LWDETR,
-    input_tensors: Tensor,
-    output_dir_path: Path,
-    *,
-    backend: str | None,
-    soc: str | None,
-    variant_name: str | None,
-    dynamic_batch: bool,
-    notes: object,
-    output_name: str | None = None,
-) -> Path:
-    """Dispatch :meth:`rfdetr.detr.RFDETR.export` to the ExecuTorch converter.
-
-    Args:
-        model: The prepared (CPU, export-mode) PyTorch module to export.
-        input_tensors: Example input tensor used to trace the graph.
-        output_dir_path: Directory where the ``.pte`` file is written.
-        backend: ExecuTorch delegation backend; must not be ``None`` (invariant enforced by
-            :func:`_resolve_export_backend`, which always sets a backend for ``format="executorch"``).
-        soc: Target SoC for backends that compile for a specific chip, or ``None``.
-        variant_name: Model variant identifier used to name the output file.
-        dynamic_batch: Whether a dynamic batch dimension was requested (always rejected below).
-        notes: User-supplied export metadata; ExecuTorch has no metadata slot, so a non-``None`` value warns.
-        output_name: Full filename override (without extension); forwarded verbatim to
-            :func:`~rfdetr.export._executorch.converter.export_executorch`.
-
-    Returns:
-        Path to the exported ``.pte`` file.
-
-    Raises:
-        RuntimeError: If ``backend`` is ``None`` (invariant violation — see Args).
-        ImportError: If the optional ``executorch`` dependency is not installed.
-
-    Examples:
-        >>> _export_executorch_format(  # doctest: +SKIP
-        ...     model, input_tensors, output_dir_path,
-        ...     backend="xnnpack", soc=None, variant_name="small",
-        ...     dynamic_batch=False, notes=None,
-        ... )
-        PosixPath('out/model.pte')
-    """
-    if notes is not None:
-        warnings.warn(
-            "`notes` is not forwarded to format='executorch' (ExecuTorch .pte has no metadata slot). "
-            "This argument is ignored.",
-            UserWarning,
-            stacklevel=3,
-        )
-    # Invariant: _resolve_export_backend always sets backend for executorch formats.
-    if backend is None:  # pragma: no cover
-        raise RuntimeError("backend must not be None for format='executorch' — invariant: _resolve_export_backend.")
-    warnings.warn(
-        "ExecuTorch export is experimental and work-in-progress.",
-        UserWarning,
-        stacklevel=3,
-    )
-    try:
-        from rfdetr.export._executorch.converter import export_executorch
-    except ImportError:
-        logger.error(
-            "It seems some dependencies for ExecuTorch export are missing."
-            " Please run `pip install rfdetr[executorch]` and try again.",
-        )
-        raise
-    # ExecuTorch consumes a torch.export graph directly, so switch the model into its
-    # export-friendly forward (the ONNX path does this inside export_onnx).
-    if hasattr(model, "export"):
-        model.export()
-    # soc only applies to the qnn backend; _resolve_export_backend leaves it None otherwise.
-    soc_kwargs = {"soc": soc} if soc is not None else {}
-    # _resolve_export_backend already validated backend against _VALID_BACKENDS at runtime;
-    # narrow the static type to match export_executorch's Literal signature.
-
-    backend_literal = cast(Literal["xnnpack", "coreml", "qnn"], backend)
-    pte_path = export_executorch(
-        model=model,
-        input_tensors=input_tensors,
-        output_dir=str(output_dir_path),
-        backend=backend_literal,
-        variant_name=variant_name,
-        dynamic_batch=dynamic_batch,
-        output_name=output_name,
-        **soc_kwargs,
-    )
-    logger.info(f"Successfully exported ExecuTorch model to: {pte_path}")
-    return pte_path
-
-
-def _export_coreml_format(
-    model: LWDETR,
-    input_tensors: Tensor,
-    output_dir_path: Path,
-    *,
-    variant_name: str | None,
-    verbose: bool,
-    notes: object,
-    compute_precision: str | None = None,
-    output_name: str | None = None,
-) -> Path:
-    """Dispatch :meth:`rfdetr.detr.RFDETR.export` to the native CoreML converter.
-
-    This is ``format="coreml"`` → ``.mlpackage`` via ``torch.export`` + ``coremltools``. It is distinct from
-    ExecuTorch's ``format="executorch", backend="coreml"`` path, which produces a ``.pte``.
-
-    Args:
-        model: The prepared (CPU) PyTorch module to export.
-        input_tensors: Example input tensor used to trace the graph.
-        output_dir_path: Directory where the ``.mlpackage`` is written.
-        variant_name: Model variant identifier used to name the output bundle.
-        verbose: Forwarded to :func:`~rfdetr.export._coreml.converter.export_coreml`.
-        notes: User-supplied export metadata; CoreML has no ONNX-style metadata slot, so a non-``None`` value warns.
-        compute_precision: ``"float32"``/``"float16"``/``None`` — forwarded to
-            :func:`~rfdetr.export._coreml.converter.export_coreml`'s ``compute_precision``.
-        output_name: Full filename override (without extension); forwarded verbatim to
-            :func:`~rfdetr.export._coreml.converter.export_coreml`.
-
-    Note:
-        Unlike the ONNX path, output names are not forwarded to ``coremltools.convert`` —
-        coremltools infers its own output names for the ``.mlpackage`` spec. Consumers must rely on
-        **output position**, not name, to match the ``(dets, labels)`` / ``(dets, labels, masks)`` /
-        ``(dets, labels, keypoints)`` contract documented on :meth:`rfdetr.detr.RFDETR.export`.
-
-    Returns:
-        Path to the exported ``.mlpackage`` bundle.
-
-    Raises:
-        ImportError: If the optional ``coreml`` dependency is not installed.
-        NotImplementedError: If the exported graph has CoreML registry gaps.
-
-    Examples:
-        Requires the optional ``coremltools`` dependency and a prepared model/input pair, so this
-        is documentation only (not a doctest):
-
-        ```python
-        _export_coreml_format(
-            model, input_tensors, output_dir_path,
-            variant_name="small", verbose=True, notes=None,
-        )
-        # -> PosixPath('out/model.mlpackage')
-        ```
-    """
-    if notes is not None:
-        warnings.warn(
-            "`notes` is not forwarded to format='coreml' (CoreML .mlpackage has no ONNX-style metadata slot). "
-            "This argument is ignored.",
-            UserWarning,
-            stacklevel=3,
-        )
-    warnings.warn(
-        "CoreML export is experimental and work-in-progress. Dynamic batch is not supported.",
-        UserWarning,
-        stacklevel=3,
-    )
-    try:
-        from rfdetr.export._coreml.converter import export_coreml
-    except ImportError:
-        logger.error(
-            "It seems some dependencies for CoreML export are missing."
-            " Please run `pip install rfdetr[coreml]` and try again.",
-        )
-        raise
-    # CoreML consumes a torch.export graph directly, so switch the model into its
-    # export-friendly forward (the ONNX path does this inside export_onnx).
-    if hasattr(model, "export"):
-        model.export()
-    mlpackage_path = export_coreml(
-        model=model,
-        input_tensors=input_tensors,
-        output_dir=str(output_dir_path),
-        variant_name=variant_name,
-        verbose=verbose,
-        compute_precision=compute_precision,
-        output_name=output_name,
-    )
-    logger.info(f"Successfully exported CoreML model to: {mlpackage_path}")
-    return mlpackage_path

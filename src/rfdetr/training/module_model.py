@@ -7,41 +7,57 @@
 
 from __future__ import annotations
 
-import importlib
-import inspect
-import math
+import dataclasses
 import random
-import warnings
+from contextlib import nullcontext
+from types import MethodType
 from typing import Any, Callable, cast
 
 import torch
 import torch.nn.functional as F  # noqa: N812 -- project-conventional alias (see AGENTS.md)
-from pytorch_lightning import LightningModule, seed_everything
+from pytorch_lightning import Callback, seed_everything
 from pytorch_lightning.core.optimizer import LightningOptimizer
-from pytorch_lightning.utilities.types import LRSchedulerConfigType, OptimizerLRSchedulerConfig
+from pytorch_lightning.plugins.precision import MixedPrecision, Precision
+from pytorch_lightning.strategies import SingleDeviceStrategy
 from torch import Tensor
-from torch.optim.lr_scheduler import LRScheduler, ReduceLROnPlateau
+from torch.optim import optimizer as torch_optimizer_module
+from torch.optim.lr_scheduler import ReduceLROnPlateau
 
-from rfdetr._namespace import _namespace_from_configs
-from rfdetr.config import (
-    ModelConfig,
-    TrainConfig,
-    _is_managed_optimizer_name,
+from rfdetr._config_resolve import (
     _is_managed_scheduler_name,
-    _resolve_native_optimizer,
 )
+from rfdetr.config import ModelConfig, MultiScale, TrainConfig
 from rfdetr.datasets.canvas import clip_boxes_to_original, compute_multi_scale_shapes, eval_target_sizes
 from rfdetr.datasets.coco import compute_multi_scale_scales
+from rfdetr.models._defaults import MODEL_DEFAULTS
+from rfdetr.models._transformer_ops import _GLOBAL_MODULE_HOOK_ATTRS
+from rfdetr.models.criterion import SetCriterion
 from rfdetr.models.lwdetr import build_criterion_from_config, build_model_from_config
-from rfdetr.models.weights import apply_lora, interpolate_position_embeddings, load_pretrain_weights
+from rfdetr.models.matcher import HungarianMatcher
+from rfdetr.models.postprocess import _postprocess_eval_batch
+from rfdetr.models.weights import (
+    _patch_embeddings,
+    adapt_input_channels,
+    apply_lora,
+    load_pretrain_weights,
+)
+from rfdetr.training._module_optim import _OptimStateMixin
+from rfdetr.training._optimizer_factory import (
+    _has_fused_adamw_ema_kernel,
+    _is_builtin_fused_adamw,
+)
 from rfdetr.training.callbacks.coco_eval import _get_ema_inner_module
-from rfdetr.training.param_groups import get_param_dict
+from rfdetr.training.callbacks.drop_schedule import DropPathCallback
+from rfdetr.training.callbacks.ema import RFDETREMACallback
+from rfdetr.training.cuda_graph_step import CudaGraphTrainingRunner
+from rfdetr.training.full_step_graph import FullStepGraph
+from rfdetr.training.fused_adamw_ema import UNSUPPORTED_ADAMW_OPTIONS
 from rfdetr.training.throughput import autocast_disabled, cast_floating_to_float32, compile_shape_count
 from rfdetr.utilities.logger import get_logger
+from rfdetr.utilities.shapes import as_pair
 
 logger = get_logger()
 
-_OptimizerFactory = Callable[..., torch.optim.Optimizer]
 
 _TRAIN_PROGRESS_LOSS_ALIASES: dict[str, str] = {
     "loss_ce": "loss_cls",
@@ -56,307 +72,26 @@ _TRAIN_PROGRESS_LOSS_ALIASES: dict[str, str] = {
 }
 
 
-def _is_builtin_fused_adamw(optimizer: object) -> bool:
-    """Return whether the config selects RF-DETR's built-in (managed, fused) AdamW path.
-
-    Args:
-        optimizer: The ``TrainConfig.optimizer`` value (string or callable).
-
-    Returns:
-        ``True`` only for the built-in ``"adamw"`` short name.
-
-    Examples:
-        >>> _is_builtin_fused_adamw("adamw")
-        True
-        >>> _is_builtin_fused_adamw("torch.optim.AdamW")
-        False
-    """
-    return isinstance(optimizer, str) and "." not in optimizer and optimizer.strip().lower() == "adamw"
+def _is_native_hook(instance: object, owner: type, name: str) -> bool:
+    """Check that Lightning's live lookup resolves to the original bound hook."""
+    hook = getattr(instance, name)
+    # A wrapper can require a host call even when it preserves the native hook's metadata.
+    return isinstance(hook, MethodType) and hook.__self__ is instance and hook.__func__ is getattr(owner, name)
 
 
-_FUSED_IGNORED_MSG = (
-    "fused_optimizer=True is ignored for optimizer=%r; the fused AdamW kernel only applies to the "
-    "built-in optimizer='adamw' path."
-)
-
-
-def _import_optimizer_class(dotted_path: str) -> _OptimizerFactory:
-    """Import an optimizer class or factory from a dotted path.
-
-    Args:
-        dotted_path: Fully-qualified path such as ``"torch.optim.AdamW"`` or
-            ``"pytorch_optimizer.Lion"``.
-
-    Returns:
-        The imported optimizer class or factory.
-
-    Raises:
-        ValueError: If the module or attribute cannot be imported.
-    """
-    module_path, _, attribute = dotted_path.rpartition(".")
-    if not module_path:
-        raise ValueError(f"optimizer {dotted_path!r} is not a valid dotted import path.")
-    try:
-        module = importlib.import_module(module_path)
-        return cast(_OptimizerFactory, getattr(module, attribute))
-    except (ImportError, AttributeError) as exc:
-        raise ValueError(
-            f"Could not import optimizer {dotted_path!r}: {exc}. "
-            "Use a fully-qualified path to an importable optimizer class, e.g. 'torch.optim.AdamW'."
-        ) from exc
-
-
-def _instantiate_explicit_optimizer(
-    optimizer_class: _OptimizerFactory,
-    optimizer_name: str,
-    param_dicts: list[dict[str, Any]],
-    optimizer_kwargs: dict[str, Any],
-) -> torch.optim.Optimizer:
-    """Instantiate an explicitly-selected optimizer from param groups and kwargs only.
-
-    Explicit optimizers (dotted import paths and callables) receive the RF-DETR
-    parameter groups — which already carry per-group learning rates — plus the
-    user's ``optimizer_kwargs`` verbatim. RF-DETR injects no ``lr`` or
-    ``weight_decay`` of its own.
-
-    Args:
-        optimizer_class: Optimizer class or factory to instantiate.
-        optimizer_name: Name used in error messages.
-        param_dicts: RF-DETR parameter groups with layer-wise learning rates.
-        optimizer_kwargs: Keyword arguments forwarded verbatim to the constructor.
-
-    Returns:
-        Instantiated optimizer.
-
-    Raises:
-        TypeError | ValueError: Re-raised with an RF-DETR-specific hint on failure.
-    """
-    try:
-        return optimizer_class(param_dicts, **optimizer_kwargs)
-    except (TypeError, ValueError) as exc:
-        raise type(exc)(
-            f"Failed to initialize optimizer {optimizer_name!r}: {exc}. "
-            "Explicit optimizers (dotted paths and callables) are built from the RF-DETR parameter "
-            "groups plus your `optimizer_kwargs` only, with no lr/weight_decay injected. Check that the "
-            "class accepts these arguments, or pass a callable/functools.partial needing only `params`."
-        ) from exc
-
-
-def _optimizer_accepts_kwarg(optimizer_class: _OptimizerFactory, name: str) -> bool:
-    """Return whether an optimizer constructor accepts a given keyword argument.
-
-    Args:
-        optimizer_class: Optimizer class or factory to inspect.
-        name: Keyword-argument name to look for.
-
-    Returns:
-        ``True`` when the constructor declares ``name`` or accepts arbitrary
-        keyword arguments, or when its signature cannot be introspected (e.g. a
-        C-implemented constructor) — in which case the constructor validates the
-        call itself.
-
-    Examples:
-        >>> _optimizer_accepts_kwarg(torch.optim.SGD, "weight_decay")
-        True
-    """
-    try:
-        signature = inspect.signature(optimizer_class)
-    except (TypeError, ValueError):
-        return True
-    parameters = signature.parameters.values()
-    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters):
-        return True
-    return name in signature.parameters
-
-
-def _instantiate_optimizer(
-    optimizer_class: _OptimizerFactory,
-    optimizer_name: str,
-    param_dicts: list[dict[str, Any]],
-    train_config: TrainConfig,
-) -> torch.optim.Optimizer:
-    """Instantiate an optimizer class with RF-DETR optimizer arguments.
-
-    ``weight_decay`` is injected only when the optimizer constructor accepts it,
-    so optimizers with a different regularization API are not forced to fail.
-
-    Args:
-        optimizer_class: Optimizer class or factory to instantiate.
-        optimizer_name: Name used in error messages.
-        param_dicts: RF-DETR parameter groups with layer-wise learning rates.
-        train_config: Training config with base optimizer hyperparameters.
-
-    Returns:
-        Instantiated optimizer.
-
-    Raises:
-        TypeError | ValueError: Re-raised with an RF-DETR-specific hint when the
-            optimizer constructor rejects the supplied arguments.
-    """
-    init_kwargs: dict[str, Any] = {"lr": train_config.lr}
-    if _optimizer_accepts_kwarg(optimizer_class, "weight_decay"):
-        init_kwargs["weight_decay"] = train_config.weight_decay
-    init_kwargs.update(train_config.optimizer_kwargs)
-    try:
-        return optimizer_class(param_dicts, **init_kwargs)
-    except (TypeError, ValueError) as exc:
-        raise type(exc)(
-            f"Failed to initialize optimizer {optimizer_name!r}: {exc}. "
-            "For managed torch.optim short names, RF-DETR passes `params`, `lr`, and (when supported) "
-            "`weight_decay`, then your `optimizer_kwargs`; this usually means an unsupported entry in "
-            "`optimizer_kwargs`."
-        ) from exc
-
-
-_SchedulerFactory = Callable[..., LRScheduler | ReduceLROnPlateau]
-
-
-def _import_scheduler_class(dotted_path: str) -> _SchedulerFactory:
-    """Import an LR-scheduler class or factory from a dotted path.
-
-    Args:
-        dotted_path: Fully-qualified path such as ``"torch.optim.lr_scheduler.StepLR"`` or
-            ``"pytorch_optimizer.CosineAnnealingWarmupRestarts"``.
-
-    Returns:
-        The imported scheduler class or factory.
-
-    Raises:
-        ValueError: If the module or attribute cannot be imported.
-    """
-    module_path, _, attribute = dotted_path.rpartition(".")
-    if not module_path:
-        raise ValueError(f"lr_scheduler {dotted_path!r} is not a valid dotted import path.")
-    try:
-        module = importlib.import_module(module_path)
-        return cast(_SchedulerFactory, getattr(module, attribute))
-    except (ImportError, AttributeError) as exc:
-        raise ValueError(
-            f"Could not import lr_scheduler {dotted_path!r}: {exc}. "
-            "Use a fully-qualified path to an importable scheduler class, e.g. 'torch.optim.lr_scheduler.StepLR'."
-        ) from exc
-
-
-def _instantiate_explicit_scheduler(
-    scheduler_factory: _SchedulerFactory,
-    scheduler_name: str,
-    optimizer: torch.optim.Optimizer,
-    scheduler_kwargs: dict[str, Any],
-) -> LRScheduler | ReduceLROnPlateau:
-    """Instantiate an explicitly-selected LR scheduler from the optimizer and kwargs only.
-
-    Explicit schedulers (dotted import paths and callables) receive the built optimizer plus the
-    user's ``lr_scheduler_kwargs`` verbatim. RF-DETR injects no ``total_steps`` / ``T_max`` of its
-    own — the managed ``"step"`` / ``"cosine"`` presets remain the runtime-aware option.
-
-    Args:
-        scheduler_factory: Scheduler class or factory to instantiate.
-        scheduler_name: Name used in error messages.
-        optimizer: The optimizer the scheduler drives.
-        scheduler_kwargs: Keyword arguments forwarded verbatim to the constructor.
-
-    Returns:
-        Instantiated scheduler.
-
-    Raises:
-        TypeError | ValueError: Re-raised with an RF-DETR-specific hint on failure.
-    """
-    try:
-        return scheduler_factory(optimizer, **scheduler_kwargs)
-    except (TypeError, ValueError) as exc:
-        raise type(exc)(
-            f"Failed to initialize lr_scheduler {scheduler_name!r}: {exc}. "
-            "Explicit schedulers (dotted paths and callables) are built from the optimizer plus your "
-            "`lr_scheduler_kwargs` only, with no total_steps/T_max injected. Check that the class accepts these "
-            "arguments, or pass a callable/functools.partial needing only the optimizer."
-        ) from exc
-
-
-def _build_managed_scheduler(
-    optimizer: torch.optim.Optimizer,
-    train_config: TrainConfig,
-    total_steps: int,
-    steps_per_epoch: int,
-    warmup_steps: int,
-) -> torch.optim.lr_scheduler.LambdaLR:
-    """Build the managed ``"step"`` / ``"cosine"`` scheduler as a warmup-aware ``LambdaLR``.
-
-    Preserves RF-DETR's built-in schedule: a linear warmup ramp over ``warmup_steps`` followed by
-    either cosine annealing down to ``min_factor`` or a 10x step decay after ``lr_drop`` epochs. The
-    ``min_factor`` and ``lr_drop`` values are read from ``lr_scheduler_kwargs`` first (the current API),
-    falling back to the deprecated ``lr_min_factor`` / ``lr_drop`` fields.
-
-    Args:
-        optimizer: The optimizer the scheduler drives.
-        train_config: Training config carrying the preset name and schedule knobs.
-        total_steps: Total optimizer steps over the whole run.
-        steps_per_epoch: Optimizer steps per epoch.
-        warmup_steps: Number of optimizer steps in the linear warmup ramp.
-
-    Returns:
-        A ``LambdaLR`` implementing the managed schedule.
-    """
-    kwargs = train_config.lr_scheduler_kwargs
-    # Managed presets are always strings (guaranteed by the _is_managed_scheduler_name branch at the call site).
-    preset = cast(str, train_config.lr_scheduler).strip().lower()
-    min_factor = float(kwargs.get("min_factor", train_config.lr_min_factor))
-    lr_drop = int(kwargs.get("lr_drop", train_config.lr_drop))
-
-    def lr_lambda(current_step: int) -> float:
-        if current_step < warmup_steps:
-            return float(current_step) / float(max(1, warmup_steps))
-        if preset == "cosine":
-            progress = float(current_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
-            return min_factor + (1 - min_factor) * 0.5 * (1 + math.cos(math.pi * progress))
-        # Step decay: drop by 10x after lr_drop epochs.
-        if current_step < lr_drop * steps_per_epoch:
-            return 1.0
-        return 0.1
-
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
-
-
-def _wrap_with_warmup(
-    scheduler: torch.optim.lr_scheduler.LRScheduler,
-    optimizer: torch.optim.Optimizer,
-    warmup_steps: int,
-) -> torch.optim.lr_scheduler.SequentialLR:
-    """Prepend a linear warmup ramp to an explicit scheduler via ``SequentialLR``.
-
-    The warmup ramps the LR from ``1 / warmup_steps`` of its base value up to full over
-    ``warmup_steps`` optimizer steps, then hands control to ``scheduler``. ``ReduceLROnPlateau`` is
-    metric-driven and cannot be composed this way — callers must skip wrapping it.
-
-    Args:
-        scheduler: The explicit scheduler to run after warmup.
-        optimizer: The optimizer both schedulers drive.
-        warmup_steps: Number of optimizer steps in the linear warmup ramp.
-
-    Returns:
-        A ``SequentialLR`` chaining the warmup ramp and ``scheduler``.
-    """
-    warmup = torch.optim.lr_scheduler.LinearLR(
-        optimizer,
-        start_factor=1.0 / max(1, warmup_steps),
-        end_factor=1.0,
-        total_iters=warmup_steps,
-    )
-    return torch.optim.lr_scheduler.SequentialLR(
-        optimizer,
-        schedulers=[warmup, scheduler],
-        milestones=[warmup_steps],
-    )
-
-
-class RFDETRModelModule(LightningModule):
+class RFDETRModelModule(_OptimStateMixin):
     """LightningModule wrapping the RF-DETR model and training loop.
 
     Args:
         model_config: Architecture configuration.
         train_config: Training hyperparameter configuration.
+        load_encoder_weights: Fetch the encoder's upstream pretrained weights when ``model_config`` has no
+            ``pretrain_weights``. Pass ``False`` when every weight is replaced right after construction.
     """
 
-    def __init__(self, model_config: ModelConfig, train_config: TrainConfig) -> None:
+    def __init__(
+        self, model_config: ModelConfig, train_config: TrainConfig, *, load_encoder_weights: bool = True
+    ) -> None:
         super().__init__()
         self.model_config = model_config
         self.train_config = train_config
@@ -371,7 +106,19 @@ class RFDETRModelModule(LightningModule):
         # step loop and the epoch-end hook. Defaults keep pre-configure behaviour (per-step stepping).
         self._lr_scheduler_interval: str = "step"
         self._lr_scheduler_monitor: str | None = None
+        # (initial_lr, weight_decay) of each parameter group as configure_optimizers() built it, and the explicit
+        # settings whose groups on_train_start() puts back over the ones a resumed checkpoint restores (#1613).
+        self._configured_param_group_settings: list[tuple[float, float | None]] = []
+        self._reapplied_param_group_settings: list[str] = []
+        self._restarts_groups_without_base: bool = False
         self._accumulated_box_normalizer: Tensor | None = None
+        # Set by _clip_manual_optimization_gradients (proof that on_before_optimizer_step actually ran
+        # for the current optimizer step) and checked/cleared by _step_optimizer. An optimizer whose
+        # step(closure=...) accepts but never calls the closure would otherwise silently skip clipping
+        # on the manual-optimization (keypoint) path; see _step_optimizer.
+        self._manual_clip_hook_fired: bool = False
+        # One-shot guard so the missing-hook warning below fires once per training run, not once per step.
+        self._manual_clip_hook_warned: bool = False
         # One-shot guard for the notice announcing that the "auto" validation-loss policy resolved to skipping the
         # loss; emitted from on_validation_epoch_start on the first real (non-sanity) validation epoch only.
         self._logged_val_loss_skip_notice: bool = False
@@ -382,12 +129,31 @@ class RFDETRModelModule(LightningModule):
         # _aux_aggregate_map() and recomputed only when loss_dict's key set changes between calls.
         self._aux_aggregate_cache: dict[str, str | None] | None = None
         self._aux_aggregate_cache_keys: frozenset[str] | None = None
+        self._cuda_graph_runner: CudaGraphTrainingRunner | None = None
+        self._full_step_runner: FullStepGraph | None = None
+        # Positional embeddings whose saved optimizer state a resume dropped; see _reset_resized_pe_optimizer_state.
+        self._resized_pe_parameters: list[torch.nn.Parameter] = []
+        # True when cuda_graphs and compile are both active: Inductor's CUDA graph trees replay the
+        # compiled kernels, so _configure_cuda_graph_runner leaves the eager runner unset and
+        # training_step marks each step for the graph-tree allocator instead.
+        self._inductor_cudagraphs: bool = False
+        # Compilation can remain enabled after the narrower Inductor graph-tree gate declines a request.
+        # Keep this separate so the eager runner never captures an OptimizedModule in a compile-only fallback.
+        self._compile_active: bool = False
+        # Epoch running sums (float32, weighted by batch size) and sample counts of the progress-bar loss terms.
+        self._progress_loss_sums: dict[str, Tensor] = {}
+        self._progress_sample_counts: dict[str, int] = {}
         # Allow partial state-dict loading when resuming from a .pth checkpoint
         # (which contains only model weights, not criterion/postprocess state).
         self.strict_loading = False
 
         # Model, criterion, and postprocessor.
-        self.model = build_model_from_config(model_config, train_config)
+        # load_encoder_weights=False skips fetching upstream encoder weights (DINOv2, or a registered encoder's) for a
+        # model whose weights are about to be replaced anyway, e.g. RFDETR.evaluate()'s transplant.
+        defaults = (
+            MODEL_DEFAULTS if load_encoder_weights else dataclasses.replace(MODEL_DEFAULTS, force_no_pretrain=True)
+        )
+        self.model = build_model_from_config(model_config, train_config, defaults=defaults)
         if model_config.pretrain_weights is not None:
             # Canonical loader handles PE interpolation, PTL .ckpt normalisation,
             # per-group query slicing, class-name extraction, partial-load warnings,
@@ -402,7 +168,11 @@ class RFDETRModelModule(LightningModule):
                         "Reset keypoint Gaussian precision outputs to unit values after pretrained weight load."
                     )
         if model_config.backbone_lora:
+            # No-op when load_pretrain_weights already wrapped the encoder to load a LoRA checkpoint.
             apply_lora(self.model)
+        # Same stem adaptation as the prediction build, so training takes ``num_channels`` inputs too.
+        adapt_input_channels(self.model, model_config.num_channels, model_config.encoder)
+        self._warn_if_stem_frozen()
 
         # Build criterion/postprocessors after potential num_classes alignment so
         # they are constructed with a config that matches the current model head.
@@ -416,36 +186,105 @@ class RFDETRModelModule(LightningModule):
 
         accelerator = str(train_config.accelerator).lower()
         uses_cuda_accelerator = accelerator in {"auto", "gpu", "cuda"}
-        allow_multi_scale_compile = bool(getattr(train_config, "compile_with_multi_scale", False))
-        compile_enabled = (
-            model_config.compile
-            and DEVICE == "cuda"
-            and uses_cuda_accelerator
-            and (not train_config.multi_scale or allow_multi_scale_compile)
-        )
-        if model_config.compile and train_config.multi_scale and not allow_multi_scale_compile:
+        # multi_scale is deliberately not part of this gate. The XLA concern it used to carry
+        # (one graph trace per scale) cannot arise here: DEVICE == "cuda" and an accelerator of
+        # auto/gpu/cuda are both required first, so an XLA or TPU run has already disabled
+        # compilation before multi-scale is even considered. Excluding it only ever disabled the
+        # CUDA path, where dynamic=True below is precisely what handles the varying (H, W).
+        compile_enabled = model_config.compile and DEVICE == "cuda" and uses_cuda_accelerator
+        if model_config.compile and not compile_enabled:
             logger.info(
-                "Disabling torch.compile: multi_scale=True causes dynamic shapes "
-                "(incompatible with XLA -- each scale = separate graph trace). "
-                "Use do_random_resize_via_padding=True on TPU to avoid recompilation overhead, "
-                "or set train_config.compile_with_multi_scale=True to compile anyway."
+                "Disabling torch.compile: RF-DETR enables it only on a CUDA device with a "
+                "CUDA-family accelerator (got DEVICE=%r, accelerator=%r). CPU and MPS are not "
+                "expected to benefit; on XLA/TPU the graph is compiled by the XLA runtime instead.",
+                DEVICE,
+                accelerator,
             )
         if compile_enabled:
-            # dynamic=True: one compiled graph handles all multi-scale input sizes instead
-            # of recompiling per (H, W) pair. suppress_errors=True: if inductor can't
-            # compile a subgraph (e.g. bicubic backward with symbolic shapes), it falls
-            # back to eager mode for that subgraph rather than crashing.
-            # capture_scalar_outputs=True: include Tensor.item() calls
-            # (gen_encoder_output_proposals / ms_deform_attn use spatial-shape .item()
-            # as Python slice indices). Safe with dynamic=True because item() results
-            # are backed symbols derived from input shapes — not unbacked symbols that
-            # would cause PendingUnbackedSymbolNotFound (which only occurs without dynamic).
-            torch._dynamo.config.suppress_errors = True
+            # Dynamic shapes let one graph handle all multi-scale input sizes instead of
+            # recompiling per (H, W) pair. The backbone projector is the exception on CUDA:
+            # Inductor's convolution-backward lowering (pytorch/pytorch#178945) pins the strides of
+            # convolutions that need an input gradient, so that frame still recompiles per size up
+            # to Dynamo's recompile limit. Past that limit the resolutions still unseen run the
+            # projector eager, while the sizes compiled before it keep their graphs and the rest of
+            # the model stays compiled at every scale. Fixed-resolution training uses a static graph
+            # so Inductor can specialize dimensions that stay fixed across training batches
+            # (a validation batch of another shape recompiles once). Positional
+            # interpolation has its own eager boundary for unsupported symbolic bicubic backward.
+            # Do not suppress other compiler errors: nested retries can flood logs and conceal
+            # lost acceleration.
+            # capture_scalar_outputs=True: include Tensor.item() calls. The per-level spatial
+            # shapes reach gen_encoder_output_proposals and ms_deform_attn as Python ints
+            # (spatial_shapes_hw), which are symbols under dynamic tracing and constants in a
+            # static specialization.
             torch._dynamo.config.capture_scalar_outputs = True
-            compile_dynamic = getattr(train_config, "compile_dynamic", True)
-            if compile_dynamic is False and train_config.multi_scale:
-                # One specialised graph per input shape: raise torch's per-frame recompile limit (default 8) above the
-                # number of distinct shapes, otherwise the shapes past the limit silently run eagerly.
+            # Inductor's coalesce tiling analysis is unsupported on the dynamic-shape path
+            # (torch/_inductor/config.py: "coalesce_tiling_analysis does not yet apply to
+            # dynamic shapes"), yet it still runs and reaches an assert in
+            # tiling_utils.get_pw_red_splits comparing size hints. That assert has no
+            # symbolic-shape escape, unlike the CantSplit branch below it, so entire forward
+            # frames fall back to eager. Turning the analysis off costs nothing under
+            # dynamic=True. Passed as a compile option rather than assigned on the inductor
+            # config module, so the default is preserved for any other compilation in this
+            # process. The knob is absent on older torch versions, where passing it would raise
+            # RuntimeError("Unexpected optimization option ..."), hence the hasattr guard.
+            # Local import: pulls in inductor, which an uncompiled run never needs.
+            import torch._inductor.config as inductor_config
+
+            compile_options: dict[str, Any] = {}
+            if hasattr(inductor_config.triton, "coalesce_tiling_analysis"):
+                compile_options["triton.coalesce_tiling_analysis"] = False
+            if model_config.cuda_graphs:
+                # Replay the compiled kernels with Inductor's CUDA graph trees. This is what
+                # mode="reduce-overhead" sets, but torch.compile rejects mode= together with
+                # options=, so the option key is passed directly. The eager CudaGraphTrainingRunner
+                # must not wrap the OptimizedModule on top of this: make_graphed_callables would
+                # capture Inductor's launch path a second time (see _configure_cuda_graph_runner).
+                unsupported_reason = self._inductor_cudagraphs_unsupported_reason(model_config, train_config)
+                if unsupported_reason is None:
+                    compile_options["triton.cudagraphs"] = True
+                    self._inductor_cudagraphs = True
+                    logger.info(
+                        "CUDA graph replay of the compiled model enabled through Inductor cudagraph trees; "
+                        "each new input shape records its own graph (TORCH_LOGS=cudagraphs shows partitions)."
+                    )
+                else:
+                    logger.warning(
+                        "Falling back to compile-only because %s; cuda_graphs together with compile is "
+                        "validated for single-GPU detection training without gradient accumulation.",
+                        unsupported_reason,
+                    )
+            # Duck-typed like the criterion capability probes below: test doubles and custom criteria
+            # need not expose a matcher at all.
+            matcher = getattr(self.criterion, "matcher", None)
+            if isinstance(matcher, HungarianMatcher):
+                # The matcher owns its compile recipe and builds the compiled cost lazily in the process that
+                # runs it, so spawn-based strategies can still pickle the criterion into their workers. It
+                # shares the model's Inductor options (the coalesce-tiling workaround applies to its dynamic
+                # graph too) and forces CUDA graph replay off on top of them itself.
+                matcher.enable_compiled_l1_cost(compile_options)
+                logger.info("Matcher L1 compilation enabled (dynamic shapes, no CUDA graphs; kernels compile on use).")
+            # OptimizedModule forwards attribute access to the wrapped LWDETR via
+            # __getattr__ at runtime, so self.model keeps working everywhere it's used below.
+            # Static specialization is measured only for the ordinary fixed-resolution detection compile path.
+            # Aspect-preserving resize (square_resize_div_64=False) pads each batch to its own (H, W),
+            # Inductor CUDA graphs keep their established recipe, and segmentation and keypoint models
+            # were not measured, so all of them stay on the dynamic compile.
+            compile_dynamic_override = getattr(train_config, "compile_dynamic", None)
+            dynamic_shapes = (
+                bool(compile_dynamic_override)
+                if compile_dynamic_override is not None
+                else (
+                    train_config.multi_scale is not MultiScale.OFF
+                    or not train_config.square_resize_div_64
+                    or bool(train_config.aug_config)
+                    or bool(train_config.canvas_shapes)
+                    or model_config.cuda_graphs
+                    or model_config.segmentation_head
+                    or model_config.use_grouppose_keypoints
+                )
+            )
+            if dynamic_shapes is False and train_config.multi_scale is not MultiScale.OFF:
                 shape_budget = compile_shape_count(model_config, train_config) * 2 + 4
                 for limit_name in ("recompile_limit", "cache_size_limit"):
                     if hasattr(torch._dynamo.config, limit_name):
@@ -454,13 +293,55 @@ class RFDETRModelModule(LightningModule):
                             limit_name,
                             max(getattr(torch._dynamo.config, limit_name), shape_budget),
                         )
-            # OptimizedModule forwards attribute access to the wrapped LWDETR via
-            # __getattr__ at runtime, so self.model keeps working everywhere it's used below.
-            self.model = torch.compile(  # type: ignore[assignment]
-                self.model, dynamic=compile_dynamic, mode=getattr(train_config, "compile_mode", None)
-            )
+            enable_compiled_losses = getattr(self.criterion, "enable_compiled_detection_losses", None)
+            if enable_compiled_losses is not None and not dynamic_shapes:
+                enable_compiled_losses()
+            compile_mode = getattr(train_config, "compile_mode", None)
+            if compile_mode is not None and not compile_options:
+                self.model = torch.compile(self.model, dynamic=dynamic_shapes, mode=compile_mode)  # type: ignore[assignment]
+            else:
+                self.model = torch.compile(self.model, dynamic=dynamic_shapes, options=compile_options or None)  # type: ignore[assignment]
+            self._compile_active = True
         if getattr(train_config, "channels_last", False):
             self.model.to(memory_format=torch.channels_last)
+
+    @staticmethod
+    def _inductor_cudagraphs_unsupported_reason(model_config: ModelConfig, train_config: TrainConfig) -> str | None:
+        """Explain why Inductor CUDA graph replay must stay off for this run, or return ``None`` when it may run.
+
+        Mirrors the single-GPU detection scope of :class:`CudaGraphTrainingRunner` from what is known at construction
+        time, plus one limit specific to cudagraph trees: the compiled backward allocates its gradient outputs inside
+        the graph pool, so a ``.grad`` adopted by the first microbatch is overwritten by the next replay and gradient
+        accumulation raises on the second microbatch.
+
+        Args:
+            model_config: Model configuration being built.
+            train_config: Training configuration for this fit run.
+
+        Returns:
+            A human-readable reason, or ``None`` when the combined path is within its validated scope.
+        """
+        if not hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+            return "this torch version has no torch.compiler.cudagraph_mark_step_begin"
+        if train_config.amp_dtype == "fp8":
+            return "FP8 graph replay requires Transformer Engine capture with compile=False"
+        if model_config.segmentation_head:
+            return "segmentation training is not supported"
+        if model_config.use_grouppose_keypoints:
+            return "keypoint training is not supported"
+        if model_config.gradient_checkpointing:
+            return "gradient checkpointing is not supported"
+        if train_config.batch_size == "auto":
+            return "distributed automatic batch sizing is unresolved during model construction"
+        if int(train_config.grad_accum_steps) > 1:
+            return f"gradient accumulation (grad_accum_steps={train_config.grad_accum_steps}) is not supported"
+        devices = train_config.devices
+        multi_device = int(train_config.num_nodes) > 1 or (isinstance(devices, int) and devices > 1)
+        if isinstance(devices, str) and devices not in {"1", "auto"}:
+            multi_device = True
+        if multi_device:
+            return f"distributed training (devices={devices!r}, num_nodes={train_config.num_nodes}) is not supported"
+        return None
 
     # ------------------------------------------------------------------
     # PTL lifecycle hooks
@@ -487,13 +368,29 @@ class RFDETRModelModule(LightningModule):
             torch.backends.cudnn.benchmark = True
 
     def on_train_start(self) -> None:
-        """Normalize restored fused-optimizer state before the first training step.
+        """Configure the CUDA graph runner, then reconcile and normalize restored optimizer state.
+
+        Device and world-size placement are only final once Lightning reaches this hook, so
+        :meth:`_configure_cuda_graph_runner` is called first to decide, for this fit run, whether ``training_step``
+        replays a captured graph or stays eager.
+
+        When the run resumed a checkpoint's optimizer state with a learning-rate or weight-decay setting passed
+        explicitly, :meth:`_reapply_configured_param_group_settings` then gives the parameter groups that setting feeds
+        the values this run configured.
 
         Lightning restores optimizer state after ``on_fit_start``.  Fused AdamW is strict about the dtype, device, and
         layout of its moment tensors, so resuming from a checkpoint can fail if Lightning rehydrates those tensors in a
         layout that no longer matches the live parameters.  Recasting same-shaped floating-point tensors here keeps the
         resumed optimizer compatible without discarding the saved momentum state.
         """
+        self._initialize_managed_epoch_length()
+        self._configure_cuda_graph_runner()
+        if self._reapplied_param_group_settings:
+            self._reapply_configured_param_group_settings()
+            self._reapplied_param_group_settings = []
+
+        self._initialize_reset_optimizer_state()
+        self._configure_full_step_runner()
         if not self._use_fused_optimizer:
             return
 
@@ -539,17 +436,459 @@ class RFDETRModelModule(LightningModule):
         with autocast_disabled(device_type):
             return self.criterion(cast_floating_to_float32(outputs), targets, **kwargs)
 
-    def _postprocess_targets(self, outputs: dict[str, Any], targets: Any) -> list[dict[str, Tensor]]:
+    def _postprocess_targets(
+        self, outputs: dict[str, Any], targets: Any, samples: Any = None
+    ) -> tuple[list[dict[str, Tensor]], Any]:
         """Postprocess ``outputs`` into original-image pixel coordinates.
 
         Canvas targets map canvas-normalised boxes back with the canvas size and fit scale, then clip them to the
         original image; other targets use ``orig_size`` exactly as before.
         """
-        results: list[dict[str, Tensor]] = self.postprocess(outputs, eval_target_sizes(targets))
+        orig_sizes = eval_target_sizes(targets)
+        results, mask_geometry = _postprocess_eval_batch(self.postprocess, outputs, orig_sizes, samples)
         if len(targets) > 0 and "fit_scale" in targets[0]:
             for result, target in zip(results, targets):
                 result["boxes"] = clip_boxes_to_original(result["boxes"], target["orig_size"])
-        return results
+        return results, mask_geometry
+
+    def _configure_cuda_graph_runner(self) -> None:
+        """Enable CUDA graph replay only for its validated single-GPU detection scope.
+
+        Raises:
+            RuntimeError: If Inductor CUDA graph replay was compiled in but the trainer resolved gradient
+                accumulation, more than one process, or Transformer Engine precision; or if the FP8 capture
+                plugin has no recipe or a compatible Transformer Engine capture API is unavailable.
+        """
+        self._cuda_graph_runner = None
+        if not getattr(self.model_config, "cuda_graphs", False):
+            return
+        if self._compile_active and not self._inductor_cudagraphs:
+            logger.info(
+                "CUDA graphs requested with compilation outside Inductor's validated scope; "
+                "training remains compile-only."
+            )
+            return
+        if self._inductor_cudagraphs:
+            # The construction-time gate read TrainConfig; trainer_kwargs can override
+            # accumulate_grad_batches and devices="auto" can resolve to several GPUs. The model is
+            # already compiled with cudagraphs, so the only safe response now is to stop.
+            if self.device.type != "cuda":
+                self._inductor_cudagraphs = False
+                logger.warning(
+                    "Disabling Inductor CUDA graph replay because the model is on %r, not CUDA; "
+                    "training will remain compile-only.",
+                    self.device.type,
+                )
+                return
+            accumulate_grad_batches = int(getattr(self.trainer, "accumulate_grad_batches", 1))
+            world_size = int(getattr(self.trainer, "world_size", 1))
+            if accumulate_grad_batches > 1 or world_size != 1:
+                raise RuntimeError(
+                    "cuda_graphs=True with compile=True is validated for single-GPU training without gradient "
+                    f"accumulation, but the trainer resolved accumulate_grad_batches={accumulate_grad_batches} and "
+                    f"world_size={world_size}. Set cuda_graphs=False or drop the accumulation / extra devices."
+                )
+            if str(getattr(self.trainer, "precision", "")).startswith("transformer-engine"):
+                raise RuntimeError(
+                    "FP8 CUDA graphs require compile=False and Transformer Engine capture; "
+                    "the trainer precision cannot override an already compiled Inductor graph run."
+                )
+            logger.info(
+                "CUDA graph replay is handled by Inductor cudagraph trees for the compiled model on %s; "
+                "the eager graph runner stays off.",
+                self.device,
+            )
+            return
+
+        unsupported_reason: str | None = None
+        if self.device.type != "cuda":
+            unsupported_reason = f"the model is on {self.device.type!r}, not CUDA"
+        elif int(getattr(self.trainer, "world_size", 1)) != 1:
+            unsupported_reason = "distributed training is not supported"
+        elif self.model_config.segmentation_head:
+            unsupported_reason = "segmentation training is not supported"
+        elif self.model_config.use_grouppose_keypoints:
+            unsupported_reason = "keypoint training is not supported"
+        elif self.model_config.gradient_checkpointing:
+            unsupported_reason = "gradient checkpointing is not supported"
+        elif str(self.trainer.precision) == "transformer-engine":
+            if not self.train_config.square_resize_div_64:
+                unsupported_reason = "FP8 capture requires square_resize_div_64=True"
+            elif self.train_config.multi_scale is not MultiScale.OFF:
+                unsupported_reason = "FP8 capture requires multi_scale=False"
+            elif int(getattr(self.trainer, "accumulate_grad_batches", self.train_config.grad_accum_steps)) != 1:
+                unsupported_reason = "FP8 capture does not support gradient accumulation"
+        elif str(self.trainer.precision) not in {"bf16-mixed", "bf16-true"}:
+            unsupported_reason = (
+                f"the trainer precision is {self.trainer.precision!r}; capture requires BF16 or Transformer Engine FP8"
+            )
+
+        if unsupported_reason is not None:
+            logger.warning("Disabling CUDA graphs because %s; training will run eagerly.", unsupported_reason)
+            return
+        if str(self.trainer.precision) == "transformer-engine":
+            recipe = getattr(self.trainer.precision_plugin, "recipe", None)
+            if recipe is None:
+                raise RuntimeError("FP8 CUDA graph capture requires the active Lightning Transformer Engine recipe.")
+            self._cuda_graph_runner = CudaGraphTrainingRunner(self.model, fp8_recipe=recipe)
+        else:
+            self._cuda_graph_runner = CudaGraphTrainingRunner(self.model)
+        logger.info(
+            "CUDA graph replay enabled for the training forward on %s (%s); the first batch of each input "
+            "shape runs eager warm-up and capture.",
+            self.device,
+            self.trainer.precision,
+        )
+
+    @property
+    def _use_fused_adamw_ema(self) -> bool:
+        """Return whether the measured combined CUDA training update is applicable."""
+        tc = self.train_config
+        runtime_world_size = getattr(self.trainer, "world_size", None)
+        if isinstance(runtime_world_size, int) and runtime_world_size != 1:
+            return False
+        strategy_name = type(getattr(self.trainer, "strategy", None)).__name__.lower()
+        if any(distributed in strategy_name for distributed in ("ddp", "fsdp", "deepspeed", "xla")):
+            return False
+        return (
+            self._use_fused_optimizer
+            and self._compile_active
+            and tc.use_ema
+            and tc.ema_update_interval == 1
+            and not any(tc.optimizer_kwargs.get(option) for option in UNSUPPORTED_ADAMW_OPTIONS)
+            and tc.devices == 1
+            and tc.num_nodes == 1
+            and tc.strategy == "auto"
+            and not self.model_config.segmentation_head
+            and not self.model_config.use_grouppose_keypoints
+            and not self.model_config.cuda_graphs
+            # The combined optimizer enforces its own norm limit even if a subclass disables clipping.
+            and _is_native_hook(self, RFDETRModelModule, "configure_gradient_clipping")
+            and not (
+                getattr(self.model_config, "full_step_cuda_graph", False)
+                # If only a step hook declined capture, preserve its ordinary AdamW fallback.
+                and self._full_step_unsupported_reason(check_step_hooks=False) is None
+            )
+            and str(self.trainer.precision) == "bf16-mixed"
+            and _has_fused_adamw_ema_kernel()
+        )
+
+    def _full_step_unsupported_reason(self, *, check_step_hooks: bool = True) -> str | None:
+        """Check eligibility before optimizer selection and after Lightning restores training state.
+
+        Args:
+            check_step_hooks: Include Lightning strategy, precision plugin, callback and module hooks in eligibility.
+
+        Returns:
+            The first reason the setup cannot use full-step capture, or None if eligible.
+        """
+        tc, trainer = self.train_config, self.trainer
+        resolution = self.model_config.resolution
+        callbacks: list[Callback] = getattr(trainer, "callbacks", [])
+        ema_callbacks = [cb for cb in callbacks if isinstance(cb, RFDETREMACallback)]
+        reason = self._inductor_cudagraphs_unsupported_reason(self.model_config, tc)
+        if reason is not None:
+            return reason
+        if self.device.type != "cuda" or trainer.world_size != 1 or trainer.accumulate_grad_batches != 1:
+            reason = "one CUDA device and one batch per optimizer step are required"
+        elif not isinstance(trainer.strategy, SingleDeviceStrategy):
+            reason = "only Lightning's single-device strategy supports full-step capture"
+        elif torch.are_deterministic_algorithms_enabled() and torch.__version__ < "2.9":
+            # The deterministic CUDA scatter backward copies strides from the CPU and synchronizes before 2.9.
+            reason = "deterministic CUDA scatter requires PyTorch 2.9 or later for full-step capture"
+        elif not FullStepGraph.backend_available(self.device):
+            reason = "the compiled CUDA matcher requires Linux, NVIDIA SM 7.0+, Triton, and torch._assert_async"
+        elif type(trainer.precision_plugin) not in (MixedPrecision, Precision) or trainer.precision not in {
+            "16-mixed",
+            "bf16-mixed",
+            "32-true",
+        }:
+            reason = "only native FP16/BF16 mixed precision and FP32 are supported"
+        elif (
+            self.model_config.cuda_graphs
+            or tc.multi_scale is not MultiScale.OFF
+            or tc.drop_path
+            or not tc.square_resize_div_64
+            or tc.pad_targets_to is not None
+        ):
+            reason = "use fixed resolution without model-only graphs, scheduled drop path, or target padding"
+        elif not isinstance(resolution, int):
+            reason = "full-step CUDA capture requires a square resolution"
+        elif as_pair(self.model_config.positional_encoding_size) != (resolution // self.model_config.patch_size,) * 2:
+            reason = "full-step compilation requires a native-resolution positional embedding table"
+        elif tc.compute_train_metrics:
+            reason = "computing training-set AP requires live model outputs"
+        elif not _is_builtin_fused_adamw(tc.optimizer) or not _is_managed_scheduler_name(tc.lr_scheduler):
+            reason = "the built-in AdamW and an LR-only managed schedule are required"
+        elif (
+            not self.model_config.fused_optimizer
+            or tc.optimizer_kwargs.get("differentiable")
+            or trainer.gradient_clip_algorithm == "value"
+        ):
+            reason = "the captured optimizer uses ordinary AdamW and global norm clipping"
+        elif (
+            type(self.criterion) is not SetCriterion
+            or type(self.criterion.matcher) is not HungarianMatcher
+            or not self.criterion.ia_bce_loss
+            or set(self.criterion.losses) != {"labels", "boxes", "cardinality"}
+        ):
+            reason = "the native IA-BCE detection criterion and Hungarian matcher are required"
+        elif any(
+            module._forward_hooks or module._forward_pre_hooks for module in (self.criterion, self.criterion.matcher)
+        ):
+            reason = "the criterion or matcher has a forward hook"
+        elif any(isinstance(cb, DropPathCallback) and (cb._drop_path > 0 or cb._dropout > 0) for cb in callbacks):
+            reason = "the callback updates dropout or drop path between batches"
+        elif len(ema_callbacks) > 1 or any(
+            type(cb) is not RFDETREMACallback or cb._update_interval_steps != 1 for cb in ema_callbacks
+        ):
+            reason = "the captured EMA requires the native callback with update interval one"
+        elif check_step_hooks:
+            reason = self._full_step_override_reason()
+        return reason
+
+    def _full_step_override_reason(self) -> str | None:
+        """Name a Lightning hook override that a captured update would skip, or return ``None``.
+
+        Checked with the rest of the setup and again before every captured batch, because a callback can be added, or a
+        hook replaced, after training has started.
+
+        Returns:
+            Why the update needs the ordinary training path, or ``None``.
+        """
+        strategy = self.trainer.strategy
+        precision = self.trainer.precision_plugin
+        for hook in ("optimizer_step", "backward"):
+            if not _is_native_hook(strategy, SingleDeviceStrategy, hook):
+                return f"the strategy overrides {hook}"
+            # The exact plugin type was checked above. MixedPrecision has its own native optimizer_step.
+            if not _is_native_hook(precision, type(precision), hook):
+                return f"the precision plugin overrides {hook}"
+        if any(
+            not _is_native_hook(callback, Callback, hook)
+            for callback in getattr(self.trainer, "callbacks", [])
+            for hook in ("on_before_backward", "on_after_backward", "on_before_zero_grad", "on_before_optimizer_step")
+        ):
+            return "a callback needs an intermediate gradient or optimizer hook"
+        if not _is_native_hook(self, RFDETRModelModule, "training_step"):
+            # A replay has already updated the weights from the native losses, and the backward that follows is a no-op,
+            # so whatever an override adds to the returned loss would never reach them.
+            return "the module overrides training_step, whose returned loss a captured update does not differentiate"
+        if any(
+            # Only the native hooks defer backward, zeroing and the optimizer step to the graph.
+            not _is_native_hook(self, RFDETRModelModule, hook)
+            for hook in (
+                "backward",
+                "optimizer_step",
+                "optimizer_zero_grad",
+                "on_before_backward",
+                "on_after_backward",
+                "on_before_zero_grad",
+                "on_before_optimizer_step",
+                "configure_gradient_clipping",
+            )
+        ):
+            return "the module overrides an intermediate gradient, clipping or optimizer hook"
+        return None
+
+    def _configure_full_step_runner(self) -> None:
+        """Enable full-step replay only when Lightning's configured lifecycle can be preserved."""
+        self._full_step_runner = None
+        if not getattr(self.model_config, "full_step_cuda_graph", False):
+            return
+        trainer = self.trainer
+        reason = self._full_step_unsupported_reason()
+        if reason is None:
+            if len(trainer.optimizers) != 1 or type(trainer.optimizers[0]) is not torch.optim.AdamW:
+                reason = "a single native AdamW optimizer is required"
+            else:
+                reason = self._full_step_hook_reason(trainer.optimizers[0])
+        if reason is not None:
+            logger.warning("Full-step CUDA capture disabled: %s. Using the ordinary training path.", reason)
+            return
+        callbacks: list[Callback] = getattr(trainer, "callbacks", [])
+        ema = next((callback for callback in callbacks if isinstance(callback, RFDETREMACallback)), None)
+        opt = cast(torch.optim.AdamW, trainer.optimizers[0])
+        self._normalize_optimizer_state(opt)
+        self._full_step_runner = FullStepGraph(
+            getattr(self.model, "_orig_mod", self.model),
+            self.criterion,
+            opt,
+            float(trainer.gradient_clip_val or 0),
+            getattr(trainer.precision_plugin, "scaler", None),
+            ema._average_model if ema else None,
+            self.parameters(),
+            self.buffers(),
+            ema._decay if ema else 0.0,
+            ema._tau if ema else 0,
+            autocast_dtype={"16-mixed": torch.float16, "bf16-mixed": torch.bfloat16, "32-true": None}[
+                trainer.precision
+            ],
+        )
+        self._full_step_runner.bindings = self._full_step_bindings()
+        logger.info("Full-step CUDA capture enabled for fixed-resolution detection.")
+
+    def _full_step_bindings(self) -> dict[str, Any]:
+        """Collect the live objects and settings that a captured update is built from and does not look up again.
+
+        Returns:
+            Each of them by the name a fallback warning gives it.
+        """
+        trainer = self.trainer
+        callbacks: list[Callback] = getattr(trainer, "callbacks", [])
+        return {
+            "detector": self.model,
+            "criterion": self.criterion,
+            "matcher": getattr(self.criterion, "matcher", None),
+            "optimizer": list(trainer.optimizers),
+            "clipping norm": trainer.gradient_clip_val,
+            "precision": (trainer.precision_plugin, getattr(trainer.precision_plugin, "scaler", None)),
+            "EMA": [(cb._average_model, cb._decay, cb._tau) for cb in callbacks if isinstance(cb, RFDETREMACallback)],
+        }
+
+    def _full_step_hook_reason(self, optimizer: torch.optim.Optimizer) -> str | None:
+        """Name a registered hook that a captured update would skip, or return ``None``.
+
+        Checked when the runner is built and again before every captured batch, because a callback can register a
+        hook after training has started.
+
+        Args:
+            optimizer: The optimizer the captured update steps.
+
+        Returns:
+            Why the batch needs the ordinary training path, or ``None``.
+        """
+        if any(getattr(torch.nn.modules.module, name, None) for name in _GLOBAL_MODULE_HOOK_ATTRS) or any(
+            module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+            for module in (*self.model.modules(), *self.criterion.modules())
+        ):
+            # A replay calls no module at all, neither the detector's nor the criterion's and its matcher's.
+            return "the detector, criterion or matcher has a forward or backward hook"
+        if optimizer._optimizer_step_pre_hooks or optimizer._optimizer_step_post_hooks:
+            return "optimizer hooks need to run on the host for every update"
+        if any(
+            parameter._backward_hooks or parameter._post_accumulate_grad_hooks
+            for group in optimizer.param_groups
+            for parameter in group["params"]
+        ):
+            # A replay runs only the kernels recorded at capture: a hook added later never runs, an earlier one
+            # loses its host side effects.
+            return "parameter gradient hooks need to run on the host for every update"
+        if getattr(torch_optimizer_module, "_global_optimizer_pre_hooks", {}) or getattr(
+            torch_optimizer_module, "_global_optimizer_post_hooks", {}
+        ):
+            return "global optimizer step hooks need to run on the host for every update"
+        return None
+
+    def _full_step_batch_reason(self, batch: tuple[Any, Any]) -> str | None:
+        """Name why this batch cannot replay the captured update, or return ``None``.
+
+        Training can change after the runner is built: an augmentation or loader can change the grid, a callback can
+        raise gradient accumulation, register a hook, freeze a parameter, unfreeze parameters into a new optimizer
+        group, reload the optimizer's state or replace the optimizer or matcher, another callback can be added, and a
+        custom collator can pad targets with a ``valid`` mask.
+
+        Args:
+            batch: Tuple of (NestedTensor samples, list of target dicts) on the training device.
+
+        Returns:
+            Why the batch needs the ordinary training path, or ``None``.
+
+        Raises:
+            ValueError: If the batch does not have one target per image, or a target does not have one row of four box
+                coordinates per label.
+        """
+        runner = self._full_step_runner
+        if runner is None:
+            return None
+        resolution = self.model_config.resolution
+        samples, targets = batch
+        # Check before any fallback. Eager matching uses box counts while the loss normalizes by label counts.
+        if len(targets) != len(samples.tensors):
+            raise ValueError(
+                f"Received {len(targets)} targets for {len(samples.tensors)} images. Expected one per image."
+            )
+        for index, target in enumerate(targets):
+            label_shape, box_shape = tuple(target["labels"].shape), tuple(target["boxes"].shape)
+            if len(label_shape) != 1 or box_shape != (*label_shape, 4):
+                raise ValueError(
+                    f"Target {index} has boxes of shape {box_shape} for labels of shape {label_shape}. "
+                    "Expected one row of four coordinates per label."
+                )
+        if samples.tensors.shape[-2:] != (resolution, resolution):
+            return f"a non-native batch shape {tuple(samples.tensors.shape)}"
+        if self.trainer.accumulate_grad_batches != 1:
+            return f"gradient accumulation changed to {self.trainer.accumulate_grad_batches} batches"
+        if any("valid" in target for target in targets):
+            return "the targets carry a 'valid' padding mask"
+        for name, live in self._full_step_bindings().items():
+            if live != runner.bindings[name]:
+                return f"the {name} changed after capture was set up"
+        # Repeat the checks made at the start: a callback can add a dropout schedule or change the setup mid-fit.
+        reason = self._full_step_hook_reason(runner.optimizer) or self._full_step_unsupported_reason()
+        if reason is None and runner.optimizer_changed():
+            reason = (
+                "the optimizer's parameter groups changed, a parameter in them was frozen or unfrozen, "
+                "or its state was reloaded"
+            )
+        return reason
+
+    def _leave_full_step_if_needed(self, batch: tuple[Any, Any]) -> None:
+        """Hand this batch and the rest of the fit to the ordinary path when a replay would not reproduce its update.
+
+        Args:
+            batch: Tuple of (NestedTensor samples, list of target dicts) on the training device.
+        """
+        reason = self._full_step_batch_reason(batch)
+        if reason is not None:
+            logger.warning(
+                "Full-step CUDA capture disabled: %s. Using the ordinary training path for the rest of the fit.",
+                reason,
+            )
+            self._full_step_runner = None
+
+    def optimizer_step(
+        self,
+        epoch: int,
+        batch_idx: int,
+        optimizer: torch.optim.Optimizer | LightningOptimizer,
+        optimizer_closure: Callable[[], Any] | None = None,
+    ) -> None:
+        """Let Lightning run its ordinary closure once; graph replay already includes its AdamW update."""
+        if self._full_step_runner is None:
+            super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
+        elif optimizer_closure is not None:
+            loss = optimizer_closure()
+            if self._full_step_runner is None:
+                # training_step left capture, so the closure only computed ordinary gradients. Apply them.
+                super().optimizer_step(epoch, batch_idx, optimizer, lambda: loss)
+
+    def backward(self, loss: Tensor, *args: Any, **kwargs: Any) -> None:
+        """Differentiate through Lightning unless the full-step graph already did so."""
+        if self._full_step_runner is None:
+            super().backward(loss, *args, **kwargs)
+
+    def optimizer_zero_grad(self, epoch: int, batch_idx: int, optimizer: torch.optim.Optimizer) -> None:
+        """Preserve the graph-owned gradient buffers while training with full-step capture."""
+        if self._full_step_runner is None:
+            super().optimizer_zero_grad(epoch, batch_idx, optimizer)
+
+    def setup(self, stage: str) -> None:
+        """Release a full-step runner that an earlier fit ending in an exception left behind.
+
+        Lightning calls :meth:`on_fit_end` only when a fit finishes, and no module hook when it raises. This hook runs
+        at the start of every stage, before the EMA callback copies the module in ``on_fit_start``, so that copy never
+        holds a stale runner's CUDA graph, stream and optimizer.
+
+        Args:
+            stage: The stage Lightning is setting up.
+        """
+        super().setup(stage)
+        self._full_step_runner = None
+
+    def on_fit_end(self) -> None:
+        """Release graph storage after the fit, before a subsequent fit can make a new EMA copy."""
+        self._full_step_runner = None
 
     def on_train_batch_start(self, batch: tuple[Any, Any], batch_idx: int) -> None:
         """Apply optional multi-scale resize to the incoming batch.
@@ -564,7 +903,10 @@ class RFDETRModelModule(LightningModule):
         tc = self.train_config
         mc = self.model_config
 
-        if tc.multi_scale and not tc.do_random_resize_via_padding:
+        # Hand the whole batch to Lightning before it selects the optimizer closure, including this batch's update.
+        self._leave_full_step_if_needed(batch)
+
+        if tc.multi_scale is MultiScale.PER_BATCH:
             samples, targets = batch
             if tc.canvas_shapes is not None:
                 # One canvas per batch: pick a (height, width) from that canvas's multi-scale shapes.
@@ -589,21 +931,32 @@ class RFDETRModelModule(LightningModule):
                 )
 
     def on_train_epoch_start(self) -> None:
-        """Reset the accumulated box normalizer at the start of every training epoch.
+        """Reset the per-epoch state and advance any custom batch sampler's epoch.
+
+        The reset state is the accumulated box normalizer and the progress-bar running means.
 
         Lightning may reuse the module across epochs without calling ``_step_optimizer`` at the boundary (for example
         when an epoch ends mid-accumulation window with a non-divisible batch count). Clearing the accumulator here
         guarantees the manual-optimization path always starts each epoch from a known state, so the first microbatch's
         gradients are scaled by its own box count and not by a stale previous-epoch denominator.
 
-        This is a no-op for non-keypoint models because they use Lightning's automatic optimization path and never
-        populate ``self._accumulated_box_normalizer``.
+        The box-normalizer reset is a no-op for non-keypoint models because they use Lightning's automatic optimization
+        path and never populate ``self._accumulated_box_normalizer``.
 
         Note: on finite datasets the final-batch fallback in ``_should_step_optimizer`` always flushes a partial
         trailing window, so this reset is the only change needed.  On IterableDatasets (infinite
         ``num_training_batches``) a partial window may survive epoch end with un-stepped gradients; those are
         discarded here and the optimizer is zeroed so the first microbatch of the new epoch starts from a clean state.
+
+        Also forwards the current epoch to ``self.trainer.datamodule.train_batch_sampler`` when
+        :meth:`~rfdetr.training.module_data.RFDETRDataModule.build_train_sampler` returned a sampler and it
+        exposes ``set_epoch`` (for example :class:`~rfdetr.datasets.multi_source.WeightedMultiSourceBatchSampler`).
+        PTL forwards only ``setup``/``teardown``/``on_exception``/``state_dict``/``prepare_data`` to a
+        ``LightningDataModule`` — never epoch hooks — so a custom batch sampler's seeded per-epoch reshuffle has
+        no other way to advance and would otherwise silently reuse the same shuffle for the entire run.
         """
+        self._progress_loss_sums = {}
+        self._progress_sample_counts = {}
         if self._accumulated_box_normalizer is not None:
             # Discard any partial accumulation window that survived the epoch boundary
             # (only possible for IterableDatasets where num_training_batches is infinite).
@@ -625,6 +978,15 @@ class RFDETRModelModule(LightningModule):
                 if name == "loss_pinhole" or name.startswith("loss_pinhole_"):
                     self.criterion.weight_dict[name] = pinhole_weight
 
+        try:
+            trainer = self.trainer
+        except RuntimeError:
+            return  # Not attached to Trainer (unit-test context); nothing to forward.
+        batch_sampler = getattr(getattr(trainer, "datamodule", None), "train_batch_sampler", None)
+        set_epoch = getattr(batch_sampler, "set_epoch", None)
+        if callable(set_epoch):
+            set_epoch(self.current_epoch)
+
     def training_step(self, batch: tuple[Any, Any], batch_idx: int) -> Tensor | dict[str, Any]:
         """Compute loss for one training step and log metrics.
 
@@ -641,26 +1003,42 @@ class RFDETRModelModule(LightningModule):
             returns a Lightning-compatible dict containing ``loss`` plus
             detached postprocessed predictions for train mAP logging.
         """
+        # A strategy, an overriding batch-start hook or raised accumulation can act after, or without, the first check.
+        self._leave_full_step_if_needed(batch)
         samples, targets = batch
         batch_size = len(targets)
         self._apply_input_memory_format(samples)
-        outputs = self.model(samples, targets)
-        if self._use_manual_optimization:
-            loss_dict, raw_loss, normalizer = self._compute_train_losses(outputs, targets)
-            loss_for_backward = self._scale_loss_for_accumulation(raw_loss, normalizer)
-        else:
-            loss_dict = self._run_criterion(outputs, targets)
+        if self._inductor_cudagraphs:
+            # Lightning holds the logged loss tensors past this step. Marking the step lets cudagraph
+            # trees reuse the previous step's output memory instead of raising "accessing tensor
+            # output of CUDAGraphs that has been overwritten by a subsequent run" on the next replay.
+            torch.compiler.cudagraph_mark_step_begin()  # type: ignore[no-untyped-call]
+        if self._full_step_runner is not None:
+            outputs: dict[str, Any] = {}
+            loss_dict = self._full_step_runner(samples, targets)
+            self._log_learning_rates(self._full_step_runner.optimizer)
             loss_for_backward = None
+        else:
+            outputs = (
+                self._cuda_graph_runner(samples, targets)
+                if self._cuda_graph_runner is not None
+                else self.model(samples, targets)
+            )
+            if self._use_manual_optimization:
+                loss_dict, raw_loss, normalizer = self._compute_train_losses(outputs, targets)
+                loss_for_backward = self._scale_loss_for_accumulation(raw_loss, normalizer)
+            else:
+                loss_dict = self._run_criterion(outputs, targets)
+                loss_for_backward = None
         weight_dict = self.criterion.weight_dict
         loss: Tensor = torch.stack([loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict]).sum()
         diagnostics_hook = getattr(self, "_diagnostics_hook", None)
         if diagnostics_hook is not None:
             diagnostics_hook.record_losses(loss, loss_dict)
-        # Automatic optimization path: divide by accumulate_grad_batches so the accumulated
-        # gradient matches a single large batch, matching the legacy engine.  PTL accumulates
-        # full-scale gradients by default; dividing here keeps the effective LR identical.
-        accumulate_grad_batches = max(1, int(self.trainer.accumulate_grad_batches))
-        loss_for_return = loss if self._use_manual_optimization else loss / accumulate_grad_batches
+        # Automatic optimization path: return the loss unscaled. Lightning divides the returned loss by
+        # ``trainer.accumulate_grad_batches`` itself (``ClosureResult.from_training_step_output``) before
+        # ``backward()``, so the accumulated gradient already equals the mean over the window; dividing here as
+        # well scaled every accumulated gradient by ``1/N**2``. The manual path scales its own backward loss above.
         train_log_sync_dist = bool(self.train_config.train_log_sync_dist)
         train_log_on_step = bool(self.train_config.train_log_on_step)
         if self.train_config.compact_train_metrics:
@@ -686,15 +1064,26 @@ class RFDETRModelModule(LightningModule):
             batch_size=batch_size,
         )
         self._log_train_progress_metrics(loss, loss_dict, batch_size=batch_size)
-        optimizer = self.optimizers()
-        if isinstance(optimizer, list):
-            optimizer = optimizer[0]
         if self._use_manual_optimization:
+            # Only the manual path drives the optimizer itself; Lightning owns it on the
+            # automatic path, so fetching it there would touch trainer.strategy for nothing.
+            optimizer = self.optimizers()
+            if isinstance(optimizer, list):
+                optimizer = optimizer[0]
             # loss_for_backward is only None in the automatic-optimization branch above,
             # which is mutually exclusive with _use_manual_optimization.
             assert loss_for_backward is not None
-            self.manual_backward(loss_for_backward)
-            if self._should_step_optimizer(batch_idx):
+            should_step = self._should_step_optimizer(batch_idx)
+            # LightningOptimizer maps sync_grad=False to DDP's no_sync context. Intermediate
+            # microbatches accumulate locally; the closing backward reduces the whole window.
+            sync_context = (
+                optimizer.toggle_model(sync_grad=should_step)
+                if isinstance(optimizer, LightningOptimizer)
+                else nullcontext()
+            )
+            with sync_context:
+                self.manual_backward(loss_for_backward)
+            if should_step:
                 self._step_optimizer(optimizer)
         if self.train_config.compute_train_metrics:
             with torch.no_grad():
@@ -714,11 +1103,11 @@ class RFDETRModelModule(LightningModule):
                 }
                 results = self._postprocess_targets(inference_outputs, targets)
             return {
-                "loss": loss_for_return.detach() if self._use_manual_optimization else loss_for_return,
+                "loss": loss.detach() if self._use_manual_optimization else loss,
                 "results": self._detach_results(results),
                 "targets": targets,
             }
-        return loss_for_return.detach() if self._use_manual_optimization else loss_for_return
+        return loss.detach() if self._use_manual_optimization else loss
 
     def _aux_aggregate_map(self, loss_dict: dict[str, Tensor], weight_dict: dict[str, float]) -> dict[str, str | None]:
         """Return the memoized ``loss_name -> aggregate train/ key`` map for the current loss_dict keys.
@@ -776,9 +1165,7 @@ class RFDETRModelModule(LightningModule):
         return train_loss_metrics
 
     def _compute_train_losses(
-        self,
-        outputs: dict[str, Tensor],
-        targets: list[dict[str, Tensor]],
+        self, outputs: dict[str, Tensor], targets: list[dict[str, Tensor]]
     ) -> tuple[dict[str, Tensor], Tensor, Tensor]:
         """Compute normalized losses for logging and raw weighted loss for backward.
 
@@ -811,149 +1198,6 @@ class RFDETRModelModule(LightningModule):
         }
         raw_loss = sum(numerator_loss_dict[k] * weight_dict[k] for k in numerator_loss_dict if k in weight_dict)
         return loss_dict, raw_loss, normalizer
-
-    def _scale_loss_for_accumulation(
-        self,
-        raw_loss: Tensor,
-        normalizer: Tensor,
-    ) -> Tensor:
-        """Scale the current numerator loss by the accumulated box denominator.
-
-        Args:
-            raw_loss: Current microbatch weighted loss numerator.
-            normalizer: Current microbatch box denominator.
-
-        Returns:
-            Loss scalar to pass to ``manual_backward``.
-        """
-        normalizer = normalizer.detach()
-        previous_normalizer = self._accumulated_box_normalizer
-        accumulated_normalizer = normalizer if previous_normalizer is None else previous_normalizer + normalizer
-        if previous_normalizer is not None:
-            self._rescale_accumulated_gradients(previous_normalizer / accumulated_normalizer)
-        self._accumulated_box_normalizer = accumulated_normalizer.detach()
-        return raw_loss / accumulated_normalizer
-
-    def _rescale_accumulated_gradients(self, scale: Tensor) -> None:
-        """Rescale gradients already accumulated in the current optimizer window.
-
-        Args:
-            scale: Multiplicative factor that converts previous gradients from the old denominator to the new one.
-        """
-        for parameter in self.parameters():
-            if parameter.grad is not None:
-                parameter.grad.mul_(scale.to(device=parameter.grad.device, dtype=parameter.grad.dtype))
-
-    def _should_step_optimizer(self, batch_idx: int) -> bool:
-        """Return whether the current batch closes an optimizer accumulation window.
-
-        The optimizer steps when either:
-
-        - The current batch closes a complete ``grad_accum_steps`` window
-          (``(batch_idx + 1) % grad_accum_steps == 0``), or
-        - This is the final batch of the epoch and a partial accumulation window
-          is still open, so the trailing microbatches are not silently dropped.
-
-        Lightning's ``Trainer.num_training_batches`` may be reported as ``float('inf')``
-        for iterable / streaming datasets where the epoch length is unknown. In that case
-        only the modulo path can ever close the window — the final-batch fallback is
-        skipped because ``batch_idx + 1`` can never reach infinity.
-
-        Args:
-            batch_idx: Batch index within the epoch.
-
-        Returns:
-            ``True`` when the optimizer should step after this batch.
-        """
-        accum_steps = max(1, int(self.train_config.grad_accum_steps))
-        if (batch_idx + 1) % accum_steps == 0:
-            return True
-        num_training_batches = getattr(self.trainer, "num_training_batches", None)
-        return (
-            isinstance(num_training_batches, (int, float))
-            and math.isfinite(num_training_batches)
-            and batch_idx + 1 >= num_training_batches
-        )
-
-    def _log_learning_rates(self, optimizer: torch.optim.Optimizer | LightningOptimizer) -> None:
-        """Log the learning-rate range used by an optimizer update.
-
-        Args:
-            optimizer: Optimizer about to update model parameters.
-        """
-        group_lrs = [param_group["lr"] for param_group in optimizer.param_groups if "lr" in param_group]
-        if not group_lrs:
-            return
-        self.log("train/lr", group_lrs[0], prog_bar=True, on_step=True, on_epoch=False)
-        self.log("train/lr_min", min(group_lrs), prog_bar=False, on_step=True, on_epoch=False)
-        self.log("train/lr_max", max(group_lrs), prog_bar=False, on_step=True, on_epoch=False)
-
-    def _step_optimizer(self, optimizer: torch.optim.Optimizer | LightningOptimizer) -> None:
-        """Clip gradients, step optimizer and scheduler, then reset accumulation state.
-
-        Args:
-            optimizer: Optimizer returned by Lightning.
-        """
-        trainer_gradient_clip_val = getattr(self.trainer, "gradient_clip_val", None)
-        if trainer_gradient_clip_val is None:
-            gradient_clip_val = self.train_config.clip_max_norm
-        elif isinstance(trainer_gradient_clip_val, (int, float)):
-            gradient_clip_val = trainer_gradient_clip_val
-        else:
-            gradient_clip_val = None
-        gradient_clip_algorithm = getattr(self.trainer, "gradient_clip_algorithm", None)
-        if not isinstance(gradient_clip_algorithm, str):
-            gradient_clip_algorithm = None
-        if gradient_clip_val is not None and gradient_clip_val > 0:
-            self.clip_gradients(
-                optimizer,
-                gradient_clip_val=gradient_clip_val,
-                gradient_clip_algorithm=gradient_clip_algorithm,
-            )
-        optimizer.step()
-        optimizer.zero_grad()
-        self._step_lr_scheduler()
-        self._accumulated_box_normalizer = None
-
-    def _current_lr_scheduler(self) -> LRScheduler | ReduceLROnPlateau | None:
-        """Return the single configured LR scheduler, or ``None`` when none is available.
-
-        Returns:
-            The scheduler object (unwrapping Lightning's single-element list), or ``None`` when no
-            scheduler is configured yet or Lightning is between fit stages.
-        """
-        try:
-            scheduler = self.lr_schedulers()
-        except (AttributeError, RuntimeError):
-            return None
-        if isinstance(scheduler, list):
-            return scheduler[0] if scheduler else None
-        return scheduler
-
-    def _step_lr_scheduler(self) -> None:
-        """Step step-interval schedulers once per optimizer step (manual-optimization path).
-
-        Epoch-interval schedulers and metric-driven ``ReduceLROnPlateau`` are stepped at epoch boundaries by
-        ``on_train_epoch_end`` / ``on_validation_epoch_end`` instead, so they are skipped here.
-        """
-        if self._lr_scheduler_interval != "step":
-            return
-        scheduler = self._current_lr_scheduler()
-        if scheduler is None or isinstance(scheduler, ReduceLROnPlateau):
-            return
-        scheduler.step()
-
-    def on_before_optimizer_step(self, optimizer: torch.optim.Optimizer) -> None:
-        """Log rates immediately before each Lightning-managed optimizer step.
-
-        Lightning invokes this hook for both automatic-optimization and
-        manual-optimization (keypoint) training paths, so it is the sole
-        emission site for learning-rate logging on either path.
-
-        Args:
-            optimizer: Optimizer about to update model parameters.
-        """
-        self._log_learning_rates(optimizer)
 
     def on_train_epoch_end(self) -> None:
         """Step epoch-interval (non-plateau) schedulers on the manual-optimization path.
@@ -1037,40 +1281,41 @@ class RFDETRModelModule(LightningModule):
             for result in results
         ]
 
-    def _log_train_progress_metrics(
-        self,
-        loss: Tensor,
-        loss_dict: dict[str, Tensor],
-        *,
-        batch_size: int,
-    ) -> None:
-        """Log compact per-step convergence metrics for the progress bar only.
+    def _log_train_progress_metrics(self, loss: Tensor, loss_dict: dict[str, Tensor], *, batch_size: int) -> None:
+        """Log the epoch running mean of the convergence metrics shown on the progress bar.
+
+        Each term shows the mean of every step since the epoch started, weighted by batch size, so one noisy batch
+        does not hide the trend. The sums stay on the device and are detached, so this adds no host sync. With
+        ``train_log_on_step=True`` every term is logged per batch and no running sums are kept.
 
         Args:
             loss: Unscaled aggregate training loss.
             loss_dict: Raw criterion loss dictionary.
-            batch_size: Current batch size used by Lightning for metric reduction metadata.
+            batch_size: Current batch size, used as the weight of this step in the running mean.
         """
         # When ``train_log_on_step`` is True, the ``train/loss`` call in ``training_step``
         # logs with ``on_step=True, on_epoch=True``; Lightning forks that into
         # ``train/loss_step`` + ``train/loss_epoch``, and ``train/loss_step`` already
-        # provides the live per-step progress-bar view. Emitting this separate ``loss``
-        # scalar in that case just duplicates it, so only log it on the default
-        # ``train_log_on_step=False`` path.
-        if not bool(self.train_config.train_log_on_step):
-            self.log(
-                "loss",
-                loss,
-                prog_bar=True,
-                logger=False,
-                on_step=True,
-                on_epoch=False,
-                batch_size=batch_size,
-            )
+        # shows the per-batch aggregate on the bar. ``train_log_on_step=True`` asks for per-step values,
+        # so every progress term is logged per batch in that mode.
+        train_log_on_step = bool(self.train_config.train_log_on_step)
+        progress_values: dict[str, Tensor] = {}
+        if not train_log_on_step:
+            progress_values["loss"] = loss
         for loss_name, progress_name in _TRAIN_PROGRESS_LOSS_ALIASES.items():
             value = loss_dict.get(loss_name)
-            if value is None:
-                continue
+            if value is not None:
+                progress_values[progress_name] = value
+        for progress_name, value in progress_values.items():
+            if not train_log_on_step:
+                # float32 accumulation: a low-precision running sum drifts over thousands of steps.
+                weighted = value.detach().float() * batch_size
+                running_sum = self._progress_loss_sums.get(progress_name)
+                total = weighted if running_sum is None else running_sum + weighted
+                self._progress_loss_sums[progress_name] = total
+                sample_count = self._progress_sample_counts.get(progress_name, 0) + batch_size
+                self._progress_sample_counts[progress_name] = sample_count
+                value = total / sample_count
             self.log(
                 progress_name,
                 value,
@@ -1081,13 +1326,7 @@ class RFDETRModelModule(LightningModule):
                 batch_size=batch_size,
             )
 
-    def _log_val_loss_metrics(
-        self,
-        loss: Tensor,
-        loss_dict: dict[str, Tensor],
-        *,
-        batch_size: int,
-    ) -> None:
+    def _log_val_loss_metrics(self, loss: Tensor, loss_dict: dict[str, Tensor], *, batch_size: int) -> None:
         """Log aggregate and component validation losses.
 
         Args:
@@ -1140,6 +1379,26 @@ class RFDETRModelModule(LightningModule):
                 return ema_inner.model
         return self.model
 
+    def _eval_forward(self, model: Any, samples: Any, *, for_loss: bool) -> Any:
+        """Forward an eval batch, asking a segmentation model for every layer's masks only when a loss follows.
+
+        In eval mode ``LWDETR`` computes the segmentation masks of the last decoder layer alone, which is all the
+        postprocessor reads. The criterion also reads the auxiliary-layer and encoder-proposal masks, so a loss on
+        eval outputs passes ``all_layer_masks=True`` to a model with a segmentation head. Any other model, such as a
+        detection ``LWDETR`` or a stand-in whose forward takes the images alone, is called exactly as before.
+
+        Args:
+            model: The model to forward through: the base model, its ``torch.compile`` wrapper or the EMA model.
+            samples: The batched images.
+            for_loss: Whether the criterion runs on the returned outputs.
+
+        Returns:
+            The model outputs.
+        """
+        if for_loss and getattr(model, "segmentation_head", None) is not None:
+            return model(samples, all_layer_masks=True)
+        return model(samples)
+
     def validation_step(self, batch: tuple[Any, Any], batch_idx: int) -> dict[str, Any]:
         """Run forward pass and postprocess for one validation step.
 
@@ -1151,13 +1410,18 @@ class RFDETRModelModule(LightningModule):
             batch_idx: Batch index within the validation epoch.
 
         Returns:
-            Dict with ``results`` (postprocessed predictions) and ``targets``.
+            Dict with postprocessed ``results``, ``targets`` and optional segmentation ``mask_geometry``.
         """
         samples, targets = batch
         self._apply_input_memory_format(samples)
+        if self._inductor_cudagraphs:
+            # Same reason as in training_step: with eval_base_model=True or use_ema=False the
+            # compiled model runs here and records its own eval-mode graph.
+            torch.compiler.cudagraph_mark_step_begin()  # type: ignore[no-untyped-call]
         eval_model = self._resolve_eval_model()
-        outputs = eval_model(samples)
-        if self._should_compute_val_loss:
+        compute_loss = self._should_compute_val_loss
+        outputs = self._eval_forward(eval_model, samples, for_loss=compute_loss)
+        if compute_loss:
             loss_dict = self._run_criterion(outputs, targets)
             weight_dict = self.criterion.weight_dict
             loss = sum(loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict)
@@ -1168,8 +1432,11 @@ class RFDETRModelModule(LightningModule):
                     "raw" if eval_model is self.model else "ema", loss, loss_dict, weight_dict
                 )
 
-        results = self._postprocess_targets(outputs, targets)
-        return {"results": results, "targets": targets}
+        results, mask_geometry = self._postprocess_targets(outputs, targets, samples)
+        batch_result = {"results": results, "targets": targets}
+        if mask_geometry is not None:
+            batch_result["mask_geometry"] = mask_geometry
+        return batch_result
 
     @property
     def _validation_loss_is_monitored(self) -> bool:
@@ -1226,259 +1493,6 @@ class RFDETRModelModule(LightningModule):
             return self._resolved_compute_val_loss
         return self._resolve_should_compute_val_loss()
 
-    @property
-    def _fused_adamw_env_eligible(self) -> bool:
-        """Return whether the runtime would enable fused AdamW, ignoring optimizer choice.
-
-        Captures only the hardware/precision preconditions (BF16 on CUDA), so the
-        custom-optimizer path can tell whether a dropped ``fused_optimizer=True``
-        would actually have mattered.
-
-        Returns:
-            ``True`` when fused AdamW is requested and the runtime supports it.
-        """
-        return (
-            self.model_config.fused_optimizer
-            and torch.cuda.is_available()
-            and torch.cuda.is_bf16_supported()
-            and str(self.trainer.precision) in {"bf16-mixed", "bf16", "bf16-true"}
-        )
-
-    @property
-    def _use_fused_optimizer(self) -> bool:
-        """Return whether fused AdamW should be used for the current training configuration.
-
-        Fused AdamW is only safe when the trainer's actual precision is a BF16 variant.  Checking GPU capability alone
-        (``is_bf16_supported()``) is
-        insufficient: on Ampere+ hardware that flag is always ``True`` even when
-        the trainer is configured for ``32-true``, which causes a ``params, grads, exp_avgs, and exp_avg_sqs must have
-        same dtype, device, and layout`` crash in DDP because gradient bucket views have non-matching strides in FP32.
-        It additionally requires the built-in ``optimizer="adamw"`` selection: fused state normalization and gradient
-        clipping are AdamW-specific and must not fire for custom optimizers.
-
-        Returns:
-            ``True`` when fused AdamW is requested, safe, and the built-in AdamW optimizer is selected.
-
-        Examples:
-            >>> from unittest.mock import patch
-            >>> module = RFDETRModelModule.__new__(RFDETRModelModule)
-            >>> module.model_config = type("Cfg", (), {"fused_optimizer": True})()
-            >>> with patch("torch.cuda.is_available", return_value=False):
-            ...     module._use_fused_optimizer
-            False
-        """
-        if not self._fused_adamw_env_eligible:
-            return False
-        return _is_builtin_fused_adamw(self.train_config.optimizer)
-
-    def configure_optimizers(self) -> OptimizerLRSchedulerConfig:
-        """Build the configured optimizer with layer-wise LR decay and scheduler.
-
-        Uses ``trainer.estimated_stepping_batches`` for total step count so cosine annealing covers the full training
-        run regardless of dataset size or accumulation settings.
-        ``optimizer="adamw"`` keeps RF-DETR's fused torch AdamW path;
-        other names can be loaded from ``pytorch-optimizer``.
-
-        Returns:
-            PTL optimizer config dict with optimizer and step-interval scheduler.
-        """
-        tc = self.train_config
-        ns = _namespace_from_configs(self.model_config, tc)
-
-        # Unwrap torch.compile's OptimizedModule so get_param_dict sees the
-        # original module's named_parameters() — compiled wrapper can cause
-        # name-prefix mismatches that put the same tensor in multiple groups.
-        model_for_params = getattr(self.model, "_orig_mod", self.model)
-        if getattr(tc, "exclude_norm_bias_from_weight_decay", False):
-            param_dicts = get_param_dict(ns, model_for_params, exclude_norm_bias_from_weight_decay=True)
-        else:
-            param_dicts = get_param_dict(ns, model_for_params)
-        param_dicts = [param_group for param_group in param_dicts if param_group["params"].requires_grad]
-
-        optimizer_cfg = tc.optimizer
-        optimizer: torch.optim.Optimizer
-        if _is_builtin_fused_adamw(optimizer_cfg):
-            # Built-in managed fused AdamW path (unchanged behavior).
-            try:
-                optimizer = torch.optim.AdamW(
-                    param_dicts,
-                    lr=tc.lr,
-                    weight_decay=tc.weight_decay,
-                    fused=self._use_fused_optimizer,
-                    **tc.optimizer_kwargs,
-                )
-            except TypeError as exc:
-                raise TypeError(
-                    f"Failed to initialize optimizer 'adamw': {exc}. "
-                    "Check optimizer_kwargs for arguments supported by torch.optim.AdamW."
-                ) from exc
-        else:
-            if self._fused_adamw_env_eligible:
-                logger.warning(_FUSED_IGNORED_MSG, optimizer_cfg)
-            if not isinstance(optimizer_cfg, str):
-                # Explicit callable / functools.partial: called with param groups only.
-                callable_name = getattr(optimizer_cfg, "__qualname__", None) or repr(optimizer_cfg)
-                optimizer = _instantiate_explicit_optimizer(optimizer_cfg, callable_name, param_dicts, {})
-            elif _is_managed_optimizer_name(optimizer_cfg):
-                # Managed native torch.optim short name (lr + signature-aware weight_decay injected).
-                native_class: _OptimizerFactory = _resolve_native_optimizer(optimizer_cfg)
-                optimizer = _instantiate_optimizer(native_class, optimizer_cfg, param_dicts, tc)
-            else:
-                # Explicit dotted import path: constructed from optimizer_kwargs only.
-                optimizer_class = _import_optimizer_class(optimizer_cfg)
-                optimizer = _instantiate_explicit_optimizer(
-                    optimizer_class, optimizer_cfg, param_dicts, tc.optimizer_kwargs
-                )
-
-        # ``trainer.estimated_stepping_batches`` is reported in *microbatch* units when
-        # the keypoint path runs with ``Trainer(accumulate_grad_batches=1)`` and manages
-        # accumulation manually. ``LambdaLR.step()`` is called once per optimizer-step
-        # (i.e. every ``grad_accum_steps`` microbatches), so the schedule must be sized
-        # in optimizer-step units rather than microbatches; otherwise warmup and cosine
-        # decay finish ``grad_accum_steps``× too early. Detection / segmentation models
-        # still rely on Lightning's automatic optimization, where PTL already accounts
-        # for ``accumulate_grad_batches`` inside ``estimated_stepping_batches`` and the
-        # division below is a no-op (``grad_accum_steps`` would be 1 in that path).
-        grad_accum_steps = max(1, int(tc.grad_accum_steps))
-        microbatches = int(self.trainer.estimated_stepping_batches)
-        # _should_step_optimizer steps the final partial window at epoch end, so the true
-        # number of optimizer steps is ceil(microbatches / grad_accum_steps).  Using floor
-        # would undercount when the epoch is not evenly divisible, causing warmup / cosine
-        # schedules to finish one step earlier than the last actual step fires.
-        total_steps = (
-            max(1, math.ceil(microbatches / grad_accum_steps)) if self._use_manual_optimization else microbatches
-        )
-        steps_per_epoch = max(1, total_steps // tc.epochs)
-        warmup_steps = int(steps_per_epoch * tc.warmup_epochs)
-
-        scheduler_cfg = tc.lr_scheduler
-        scheduler: LRScheduler | ReduceLROnPlateau
-        interval = "step"
-        monitor: str | None = None
-        if _is_managed_scheduler_name(scheduler_cfg):
-            # Managed "step" / "cosine" preset — warmup + total-step sizing baked into a LambdaLR (unchanged behavior).
-            scheduler = _build_managed_scheduler(optimizer, tc, total_steps, steps_per_epoch, warmup_steps)
-        else:
-            if not isinstance(scheduler_cfg, str):
-                # Explicit callable / functools.partial: built from the optimizer only (kwargs baked in).
-                scheduler_name = getattr(scheduler_cfg, "__qualname__", None) or repr(scheduler_cfg)
-                scheduler = _instantiate_explicit_scheduler(scheduler_cfg, scheduler_name, optimizer, {})
-            else:
-                # Explicit dotted import path: constructed from lr_scheduler_kwargs only.
-                scheduler_class = _import_scheduler_class(scheduler_cfg)
-                scheduler = _instantiate_explicit_scheduler(
-                    scheduler_class, scheduler_cfg, optimizer, tc.lr_scheduler_kwargs
-                )
-            interval = tc.lr_scheduler_interval
-            if isinstance(scheduler, ReduceLROnPlateau):
-                monitor = tc.lr_scheduler_monitor
-                if monitor == "val/loss" and tc.compute_val_loss is False:
-                    raise ValueError(
-                        "compute_val_loss=False is incompatible with ReduceLROnPlateau monitoring 'val/loss'. "
-                        "Set compute_val_loss=True or 'auto', or select a metric that is produced."
-                    )
-                # The monitored metric (e.g. val/loss) is only available per epoch, so plateau always steps
-                # on the epoch boundary regardless of the configured interval.
-                interval = "epoch"
-                if warmup_steps > 0:
-                    logger.warning(
-                        "warmup_epochs=%s is ignored for ReduceLROnPlateau; a metric-driven scheduler cannot "
-                        "be composed with a linear warmup ramp.",
-                        tc.warmup_epochs,
-                    )
-            else:
-                # Auto-wrap explicit schedulers with a linear warmup ramp. The wrap is stepped at the same cadence as
-                # the scheduler, so size it in the scheduler's own units: optimizer steps for "step", epochs for "epoch"
-                # (otherwise a step-sized ramp stepped once per epoch would stretch across the whole run).
-                if interval == "step":
-                    warmup_units = warmup_steps
-                else:
-                    # Epoch cadence: the ramp is stepped once per epoch. ceil keeps a fractional warmup_epochs from
-                    # truncating to zero (a silently dropped warmup). A single-epoch ramp has start_factor == 1.0,
-                    # i.e. a flat no-op that looks like warmup but isn't, so a gradual epoch-granular warmup needs
-                    # >= 2 epochs; warn and skip rather than emit a degenerate ramp.
-                    warmup_units = math.ceil(tc.warmup_epochs)
-                    if tc.warmup_epochs > 0 and warmup_units < 2:
-                        logger.warning(
-                            "warmup_epochs=%s with lr_scheduler_interval='epoch' cannot form a gradual warmup ramp "
-                            "(epoch-granular warmup needs >= 2 epochs); skipping warmup. Use "
-                            "lr_scheduler_interval='step' for sub-epoch warmup, or set warmup_epochs >= 2.",
-                            tc.warmup_epochs,
-                        )
-                        warmup_units = 0
-                if warmup_units > 0:
-                    scheduler = _wrap_with_warmup(scheduler, optimizer, warmup_units)
-
-        self._lr_scheduler_interval = interval
-        self._lr_scheduler_monitor = monitor
-
-        lr_scheduler_config: LRSchedulerConfigType = {"scheduler": scheduler, "interval": interval}
-        if monitor is not None:
-            lr_scheduler_config["monitor"] = monitor
-        return {
-            "optimizer": optimizer,
-            "lr_scheduler": lr_scheduler_config,
-        }
-
-    def clip_gradients(
-        self,
-        optimizer: torch.optim.Optimizer | LightningOptimizer,
-        gradient_clip_val: float | None = None,
-        gradient_clip_algorithm: str | None = None,
-    ) -> None:
-        """Override PTL gradient clipping to support fused AdamW.
-
-        PTL's AMP precision plugin refuses to clip gradients when the optimizer declares it handles unscaling internally
-        (fused=True).  When fused is active we are on BF16 (no GradScaler) so ``clip_grad_norm_`` is correct.  For the
-        non-fused path (FP16 + GradScaler or FP32) we delegate to ``super()`` to preserve scaler-aware unscaling.
-
-        Args:
-            optimizer: The current optimizer.
-            gradient_clip_val: Maximum gradient norm.
-            gradient_clip_algorithm: Clipping algorithm; forwarded to super()
-                for the non-fused path.
-        """
-        if self._use_fused_optimizer:
-            if gradient_clip_val and gradient_clip_val > 0:
-                torch.nn.utils.clip_grad_norm_(self.parameters(), gradient_clip_val)
-        else:
-            # PTL's own type stub only declares Optimizer here, but LightningOptimizer dynamically
-            # multiply-inherits from the wrapped optimizer's class, so it satisfies this at runtime too.
-            super().clip_gradients(
-                optimizer,  # type: ignore[arg-type]
-                gradient_clip_val=gradient_clip_val,
-                gradient_clip_algorithm=gradient_clip_algorithm,
-            )
-
-    @staticmethod
-    def _normalize_optimizer_state(optimizer: torch.optim.Optimizer) -> int:
-        """Cast restored floating-point optimizer state tensors to match live parameters.
-
-        Args:
-            optimizer: AdamW optimizer whose state may have been rehydrated with a mismatched dtype or layout.
-
-        Returns:
-            Number of state tensors that were reallocated to match the current parameter layout.
-        """
-        normalized = 0
-        for group in optimizer.param_groups:
-            for param in group["params"]:
-                state = optimizer.state.get(param)
-                if not state:
-                    continue
-                for key, value in list(state.items()):
-                    if not isinstance(value, torch.Tensor) or not value.is_floating_point():
-                        continue
-                    if value.shape != param.shape:
-                        continue
-                    if value.device == param.device and value.dtype == param.dtype and value.stride() == param.stride():
-                        continue
-                    restored = torch.empty_like(param)
-                    restored.copy_(value.to(device=param.device, dtype=param.dtype))
-                    state[key] = restored
-                    normalized += 1
-        return normalized
-
     def test_step(self, batch: tuple[Any, Any], batch_idx: int) -> dict[str, Any]:
         """Run forward pass and postprocess for one test step.
 
@@ -1491,18 +1505,22 @@ class RFDETRModelModule(LightningModule):
             batch_idx: Batch index within the test epoch.
 
         Returns:
-            Dict with ``results`` (postprocessed predictions) and ``targets``.
+            Dict with postprocessed ``results``, ``targets`` and optional segmentation ``mask_geometry``.
         """
         samples, targets = batch
-        outputs = self.model(samples)
-        if self.train_config.compute_test_loss:
+        compute_loss = self.train_config.compute_test_loss
+        outputs = self._eval_forward(self.model, samples, for_loss=compute_loss)
+        if compute_loss:
             loss_dict = self.criterion(outputs, targets)
             weight_dict = self.criterion.weight_dict
             loss = sum(loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict)
             self.log("test/loss", loss, sync_dist=True, batch_size=len(targets))
 
-        results = self._postprocess_targets(outputs, targets)
-        return {"results": results, "targets": targets}
+        results, mask_geometry = self._postprocess_targets(outputs, targets, samples)
+        batch_result = {"results": results, "targets": targets}
+        if mask_geometry is not None:
+            batch_result["mask_geometry"] = mask_geometry
+        return batch_result
 
     def predict_step(self, batch: tuple[Any, Any], batch_idx: int, dataloader_idx: int = 0) -> Any:
         """Run inference on a preprocessed batch and return postprocessed results.
@@ -1513,67 +1531,30 @@ class RFDETRModelModule(LightningModule):
             dataloader_idx: Index of the predict dataloader.
 
         Returns:
-            Postprocessed detection results from ``PostProcess``.
+            Postprocessed detection results from ``PostProcess``. In a padded segmentation batch the built-in
+            postprocessor takes each image's masks from its own part of the canvas, as validation and test do.
         """
         samples, targets = batch
         with torch.no_grad():
             outputs = self.model(samples)
-        return self._postprocess_targets(outputs, targets)
+        results, _ = self._postprocess_targets(outputs, targets, samples)
+        return results
 
-    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
-        """Auto-detect legacy formats and reconcile PE shapes at checkpoint load time.
+    def _warn_if_stem_frozen(self) -> None:
+        """Warn when the patch embedding of a multi-channel model is frozen, so its stem filters are not trained.
 
-        PTL calls this hook before applying ``checkpoint["state_dict"]`` to the module.  Three normalisation steps are
-        applied in order:
-
-        1. **Raw legacy format** — a ``*.pth`` file loaded directly by
-           ``Trainer`` (e.g. via ``ckpt_path=``).  Recognised by the presence of ``"model"`` without ``"state_dict"``.
-           The state dict is rewritten in-place with the ``"model."`` prefix so PTL can apply it normally.
-
-        2. **Positional-embedding interpolation** — when the checkpoint was
-           saved at a different image resolution than the current model, the DINOv2 ``position_embeddings`` tensor shape
-           will mismatch. :func:`~rfdetr.models.weights.interpolate_position_embeddings` is called to bicubic-resize the
-           PE to ``model_config.positional_encoding_size`` before PTL applies the state dict.  Regression fix for
-           :issue:`998`.
-
-        3. **Converted format** — a file produced by
-           :func:`~rfdetr.training.checkpoint.convert_legacy_checkpoint` that already has ``"state_dict"`` but also
-           carries ``"legacy_ema_state_dict"``.  The EMA weights are stashed on ``self._pending_legacy_ema_state`` for
-           optional restoration by :class:`~rfdetr.training.callbacks.ema.RFDETREMACallback`.
-
-        Note:
-            This hook only fires on ``Trainer(ckpt_path=...)`` resume paths. Fresh-train bootstrap from a
-            ``pretrain_weights`` checkpoint runs through :func:`~rfdetr.models.weights.load_pretrain_weights` during
-            ``__init__`` instead — that helper performs its own PTL ``.ckpt`` normalisation (``state_dict`` → ``model``
-            key, ``_orig_mod`` strip) and PE interpolation, so the two code paths intentionally do not share state.
-
-        Args:
-            checkpoint: Checkpoint dict passed in by PTL (mutated in-place).
+        Runs after the stem has its final width, so it reports the state training starts from, whether the filters were
+        adapted from a 3-channel stem or loaded from a checkpoint of an already widened model.  Does nothing for a
+        3-channel model.
         """
-        # Raw legacy .pth: no "state_dict" key — build it from "model".
-        if "model" in checkpoint and "state_dict" not in checkpoint:
-            checkpoint["state_dict"] = {"model." + k: v for k, v in checkpoint["model"].items()}
-
-        # Interpolate DINOv2 positional embeddings when the checkpoint was saved
-        # at a different resolution than the current model.  PTL applies
-        # checkpoint["state_dict"] immediately after this hook, so the shapes
-        # must already match at this point.  Regression: #998.
-        if "state_dict" in checkpoint:
-            interpolate_position_embeddings(
-                checkpoint["state_dict"],
-                self.model_config.positional_encoding_size,
-            )
-
-        # Stash legacy EMA weights for RFDETREMACallback.setup(), which restores
-        # them into AveragedModel when resuming from converted legacy checkpoints.
-        if "legacy_ema_state_dict" in checkpoint:
-            self._pending_legacy_ema_state = checkpoint["legacy_ema_state_dict"]
-            warnings.warn(
-                "Checkpoint contains legacy EMA weights (`legacy_ema_state_dict`). "
-                "Add RFDETREMACallback to your trainer callbacks to restore them; "
-                "without it the stashed weights will be ignored.",
-                UserWarning,
-                stacklevel=2,
+        num_channels = self.model_config.num_channels
+        if num_channels == 3:
+            return
+        if not _patch_embeddings(self.model).projection.weight.requires_grad:
+            logger.warning(
+                "The patch embedding is frozen (freeze_encoder or backbone_lora), so its filters for "
+                "num_channels=%d are not trained.",
+                num_channels,
             )
 
     def reinitialize_detection_head(self, num_classes: int) -> None:

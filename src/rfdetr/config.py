@@ -7,28 +7,69 @@
 
 import functools
 import importlib
-import json
 import os
 import warnings
 from collections.abc import Callable, Mapping
 from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, Dict, Literal, Optional, TypeAlias
+from typing import Any, ClassVar, Dict, Literal, Optional, Self, TypeAlias
 
 import torch
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    TypeAdapter,
+    ValidationError,
+    ValidationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 from pydantic_core import PydanticUndefined
 from torch.optim import Optimizer
-from torch.optim.lr_scheduler import LRScheduler, ReduceLROnPlateau
 
+from rfdetr._config_resolve import (
+    _MANAGED_SCHEDULER_KWARGS,
+    _MANAGED_SCHEDULER_PRESETS,
+    _OPTIMIZER_MANAGED_KWARGS,
+    _desugar_optimizer_callable,
+    _desugar_scheduler_callable,
+    _is_managed_optimizer_name,
+    _is_managed_scheduler_name,
+    _resolve_native_optimizer,
+)
+from rfdetr._config_resolve import (
+    DEVICE as DEVICE,
+)
+from rfdetr._config_resolve import (
+    SchedulerType as SchedulerType,
+)
 from rfdetr.diagnostics_config import DiagnosticsConfig
+from rfdetr.utilities.shapes import _is_bool, as_pair
 
 EncoderName: TypeAlias = Literal["dinov2_windowed_small", "dinov2_windowed_base", "dinov2_registers_windowed_small"]
+#: Dataset layout selectable via ``TrainConfig.dataset_file``. The builder registry that resolves each name lives
+#: in ``rfdetr.datasets``; this alias is the single typed source of the accepted names.
+DatasetFile: TypeAlias = Literal["coco", "o365", "roboflow", "yolo", "webdataset"]
 PathLikeStr: TypeAlias = str | Path
+#: Mixed-precision autocast dtype; ``None`` disables autocast (full fp32).
+AmpDtype: TypeAlias = Literal["auto", "bf16", "fp16", "fp8"] | None
+#: COCO evaluation backend selectable via ``TrainConfig.eval_backend``. The runtime registry that resolves each
+#: name lives in ``rfdetr.training.coco_map``; this alias is the single typed source of the accepted names.
+CocoEvalBackend: TypeAlias = Literal["hotcoco", "hotcoco_streaming", "faster_coco_eval", "ufcoco", "vernier"]
+#: Default ``TrainConfig.amp_dtype``. Any other value counts as an explicit opt-in that outranks the
+#: deprecated ``ModelConfig.amp`` toggle (see ``_resolve_amp_dtype``).
+_AMP_DTYPE_DEFAULT: AmpDtype = "auto"
 
 __all__ = [
+    "AmpDtype",
     "AugmentationBackend",
+    "CocoEvalBackend",
+    "DatasetFile",
     "ModelConfig",
+    "MultiScale",
     "RFDETRBaseConfig",
     "RFDETRLargeDeprecatedConfig",
     "RFDETRNanoConfig",
@@ -84,6 +125,39 @@ def _package_importable(module_name: str) -> bool:
         return False
 
 
+class MultiScale(str, Enum):
+    """Multi-scale training mode for ``TrainConfig.multi_scale``.
+
+    ``PER_BATCH`` draws one random scale per batch and applies it in ``RFDETRLightningModule.on_train_batch_start`` by
+    interpolating the already collated batch (the dataset resizes every sample to the largest scale). ``PER_SAMPLE``
+    draws a scale per sample inside the dataset transforms and collate pads to the batch maximum. ``OFF`` trains at the
+    fixed ``ModelConfig.resolution``. Booleans are accepted as input (``True`` is ``PER_BATCH``, the behaviour the old
+    ``multi_scale=True`` default had; ``False`` is ``OFF``) but are never stored as such.
+    """
+
+    OFF = "off"
+    PER_BATCH = "per-batch"
+    PER_SAMPLE = "per-sample"
+
+    @classmethod
+    def from_value(cls, value: "MultiScale | str | bool") -> "MultiScale":
+        """Normalize a member, its string value, or a legacy boolean to a member.
+
+        Examples:
+            >>> MultiScale.from_value(True)
+            <MultiScale.PER_BATCH: 'per-batch'>
+            >>> MultiScale.from_value(False)
+            <MultiScale.OFF: 'off'>
+            >>> MultiScale.from_value("per-sample")
+            <MultiScale.PER_SAMPLE: 'per-sample'>
+        """
+        if value is True:
+            return cls.PER_BATCH
+        if value is False:
+            return cls.OFF
+        return cls(value)
+
+
 class AugmentationBackend(str, Enum):
     """Concrete augmentation backend selector for ``TrainConfig.augmentation_backend``.
 
@@ -111,18 +185,21 @@ class AugmentationBackend(str, Enum):
         """Resolve a string to a concrete backend, auto-picking the best installed one.
 
         Legacy string aliases (``"gpu"``, ``"tv"``, ``"albu"``) are mapped to their current form
-        first. ``"cpu"`` auto-picks the best *installed* CPU backend: Albumentations > Kornia
-        (CPU) > torchvision. ``"auto"`` additionally prefers Kornia first when ``has_cuda=True``
-        and Kornia is installed, then falls back to the same CPU priority. The concrete backend
-        ``"cpu"``/``"auto"`` resolve to can therefore vary across environments — pass
-        ``"torchvision"`` explicitly to force torchvision regardless of what's installed.
+        first. ``"cpu"`` auto-picks the best *installed* backend: Albumentations > Kornia >
+        torchvision, where Kornia is eligible only when ``has_cuda=True``. ``"auto"`` additionally
+        prefers Kornia first when ``has_cuda=True`` and Kornia is installed, then falls back to the
+        same priority. Neither ever resolves to Kornia without CUDA, because the Kornia training path
+        refuses to run without a CUDA device. The concrete backend ``"cpu"``/``"auto"`` resolve to
+        can therefore vary across environments — pass ``"torchvision"`` explicitly to force
+        torchvision regardless of what's installed.
 
         Args:
             value: Backend name string.
-            has_cuda: Whether a CUDA device is available. Only consulted for ``"auto"`` — callers
-                that care about CUDA-gated GPU selection (e.g. dataset builders) compute this via
-                their own fork-safe CUDA check and pass it in; this function does not probe CUDA
-                itself to avoid importing device-detection code from other modules.
+            has_cuda: Whether a CUDA device is available. Consulted for ``"cpu"`` and ``"auto"``,
+                which only pick Kornia when it is ``True`` — callers that care about CUDA-gated GPU
+                selection (e.g. dataset builders) compute this via their own fork-safe CUDA check and
+                pass it in; this function does not probe CUDA itself to avoid importing
+                device-detection code from other modules.
 
         Returns:
             Concrete ``AugmentationBackend`` member.
@@ -142,7 +219,7 @@ class AugmentationBackend(str, Enum):
                 return cls.KORNIA
             if cls.ALBU._is_available():
                 return cls.ALBU
-            if cls.KORNIA._is_available():
+            if has_cuda and cls.KORNIA._is_available():
                 return cls.KORNIA
             return cls.TV
         try:
@@ -181,225 +258,6 @@ class PretrainWeightsCompatibilityWarning(UserWarning):
     lower accuracy."""
 
 
-def _detect_device() -> str:
-    """Detect the best available device **without** initialising the CUDA runtime.
-
-    ``torch.cuda.is_available()`` creates a CUDA driver context that makes ``_is_in_bad_fork()`` return ``True`` in
-    child processes.  This breaks fork-based DDP strategies (e.g. ``ddp_notebook``) in notebook environments.
-
-    We defer to :func:`torch.accelerator.current_accelerator` (PyTorch ≥ 2.4) when available — it queries the driver
-    through NVML without creating a primary context.  On older builds we fall back to ``torch.cuda.is_available()``.
-
-    ``check_available=True`` is required: without it ``current_accelerator()`` only reports the *compile-time*
-    accelerator, so the default CUDA wheel on a machine without an NVIDIA driver yields ``"cuda"`` and every model build
-    crashes with "Found no NVIDIA driver".  The runtime check is NVML-backed and still avoids creating a CUDA context.
-    Builds whose ``current_accelerator`` predates the ``check_available`` kwarg get the same runtime verification via
-    ``torch.accelerator.is_available``.
-    """
-    accelerator = getattr(torch, "accelerator", None)
-    current_accelerator = getattr(accelerator, "current_accelerator", None)
-    if current_accelerator is not None:
-        try:
-            try:
-                accel = current_accelerator(check_available=True)
-            except TypeError:
-                accel = current_accelerator()
-                if accel is not None and accelerator is not None and not accelerator.is_available():
-                    accel = None
-            if accel is not None:
-                return str(accel)
-            return "cpu"
-        except RuntimeError:
-            return "cpu"
-    # Fallback for PyTorch < 2.4 — this DOES create a CUDA driver context.
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
-
-
-DEVICE: str = _detect_device()
-_OPTIMIZER_MANAGED_KWARGS = {"params", "lr", "weight_decay", "fused"}
-
-
-def _resolve_native_optimizer(name: str) -> type[Optimizer]:
-    """Resolve a bare optimizer short name to a ``torch.optim`` optimizer class.
-
-    Only native ``torch.optim`` optimizers may be selected by short name; the match
-    is case-insensitive (``"adamw"`` → ``torch.optim.AdamW``, ``"sgd"`` → ``torch.optim.SGD``).
-    Any other optimizer must be given as a full dotted import path or a callable.
-
-    Args:
-        name: A bare optimizer name (no dotted import path).
-
-    Returns:
-        The matching ``torch.optim`` optimizer class.
-
-    Raises:
-        ValueError: If ``name`` is not a native ``torch.optim`` optimizer.
-
-    Examples:
-        >>> _resolve_native_optimizer("adamw") is torch.optim.AdamW
-        True
-    """
-    target = name.strip().lower()
-    for attribute in dir(torch.optim):
-        candidate = getattr(torch.optim, attribute)
-        if isinstance(candidate, type) and issubclass(candidate, Optimizer) and attribute.lower() == target:
-            return candidate
-    raise ValueError(
-        f"Unknown native optimizer {name!r}. Short names must name a torch.optim optimizer "
-        "(e.g. 'adamw', 'sgd', 'adam'); use a full dotted import path or a callable for anything else."
-    )
-
-
-def _is_managed_optimizer_name(optimizer: object) -> bool:
-    """Return whether an optimizer config selects RF-DETR's managed construction.
-
-    Managed mode covers bare ``torch.optim`` short names (e.g. ``"adamw"``, ``"sgd"``);
-    RF-DETR injects ``lr`` and a signature-aware ``weight_decay`` there. A dotted import
-    path or a callable selects explicit mode, where the optimizer is built only from
-    ``optimizer_kwargs`` (or the callable's own bound arguments).
-
-    Args:
-        optimizer: The ``TrainConfig.optimizer`` value.
-
-    Returns:
-        ``True`` for managed short-name strings, ``False`` for dotted paths and callables.
-
-    Examples:
-        >>> _is_managed_optimizer_name("sgd")
-        True
-        >>> _is_managed_optimizer_name("torch.optim.AdamW")
-        False
-    """
-    return isinstance(optimizer, str) and "." not in optimizer
-
-
-def _desugar_optimizer_callable(
-    optimizer: Callable[..., Optimizer],
-) -> tuple[str | None, dict[str, Any] | None, str | None]:
-    """Decompose a callable optimizer into a serializable ``(dotted_path, kwargs)`` form.
-
-    Reconstructable callables — an importable top-level class or function, optionally
-    wrapped in ``functools.partial`` with JSON-serializable keyword arguments and no
-    positional arguments — desugar to a dotted import path plus keyword arguments that
-    round-trip through ``training_config.json``.
-
-    Args:
-        optimizer: A callable or ``functools.partial`` given as ``TrainConfig.optimizer``.
-
-    Returns:
-        ``(dotted_path, kwargs, None)`` when reconstructable, otherwise
-        ``(None, None, reason)`` where ``reason`` explains how to make it compatible.
-    """
-    func: Any = optimizer
-    extracted_kwargs: dict[str, Any] = {}
-    if isinstance(optimizer, functools.partial):
-        if optimizer.args:
-            return None, None, "pass every functools.partial argument as a keyword, not positionally"
-        func = optimizer.func
-        extracted_kwargs = dict(optimizer.keywords or {})
-
-    module = getattr(func, "__module__", None)
-    qualname = getattr(func, "__qualname__", None)
-    if module is None or qualname is None or "<" in qualname:
-        return (
-            None,
-            None,
-            "define the optimizer as an importable top-level class or function (no lambda or nested definition)",
-        )
-
-    try:
-        json.dumps(extracted_kwargs)
-    except (TypeError, ValueError):
-        return (
-            None,
-            None,
-            "use only JSON-serializable functools.partial keyword arguments (no tensors, modules, or callables)",
-        )
-
-    return f"{module}.{qualname}", extracted_kwargs, None
-
-
-_MANAGED_SCHEDULER_PRESETS = {"step", "cosine"}
-_DEPRECATED_LR_FIELD_KWARGS = {"lr_drop": "lr_drop", "lr_min_factor": "min_factor"}
-# Keys the managed "step" / "cosine" presets actually consume from lr_scheduler_kwargs.
-_MANAGED_SCHEDULER_KWARGS = {"min_factor", "lr_drop"}
-
-# ReduceLROnPlateau does not subclass LRScheduler but is a supported explicit scheduler.
-SchedulerType: TypeAlias = LRScheduler | ReduceLROnPlateau
-
-
-def _is_managed_scheduler_name(lr_scheduler: object) -> bool:
-    """Return whether an lr_scheduler config selects an RF-DETR managed preset.
-
-    Managed presets are the built-in ``"step"`` and ``"cosine"`` schedules, which own warmup
-    and total-step sizing. A dotted import path or a callable instead selects an explicit
-    scheduler built from ``lr_scheduler_kwargs`` (or the callable's own bound arguments).
-
-    Args:
-        lr_scheduler: The ``TrainConfig.lr_scheduler`` value.
-
-    Returns:
-        ``True`` for managed preset short names, ``False`` for dotted paths and callables.
-
-    Examples:
-        >>> _is_managed_scheduler_name("cosine")
-        True
-        >>> _is_managed_scheduler_name("torch.optim.lr_scheduler.StepLR")
-        False
-    """
-    return isinstance(lr_scheduler, str) and lr_scheduler.strip().lower() in _MANAGED_SCHEDULER_PRESETS
-
-
-def _desugar_scheduler_callable(
-    lr_scheduler: Callable[..., SchedulerType],
-) -> tuple[str | None, dict[str, Any] | None, str | None]:
-    """Decompose a callable lr_scheduler into a serializable ``(dotted_path, kwargs)`` form.
-
-    Reconstructable callables — an importable top-level class or function, optionally wrapped in
-    ``functools.partial`` with JSON-serializable keyword arguments and no positional arguments —
-    desugar to a dotted import path plus keyword arguments that round-trip through
-    ``training_config.json``. The optimizer is supplied at build time, never baked into the callable.
-
-    Args:
-        lr_scheduler: A callable or ``functools.partial`` given as ``TrainConfig.lr_scheduler``.
-
-    Returns:
-        ``(dotted_path, kwargs, None)`` when reconstructable, otherwise
-        ``(None, None, reason)`` where ``reason`` explains how to make it compatible.
-    """
-    func: Any = lr_scheduler
-    extracted_kwargs: dict[str, Any] = {}
-    if isinstance(lr_scheduler, functools.partial):
-        if lr_scheduler.args:
-            return None, None, "pass every functools.partial argument as a keyword, not positionally"
-        func = lr_scheduler.func
-        extracted_kwargs = dict(lr_scheduler.keywords or {})
-
-    module = getattr(func, "__module__", None)
-    qualname = getattr(func, "__qualname__", None)
-    if module is None or qualname is None or "<" in qualname:
-        return (
-            None,
-            None,
-            "define the lr_scheduler as an importable top-level class or function (no lambda or nested definition)",
-        )
-
-    try:
-        json.dumps(extracted_kwargs)
-    except (TypeError, ValueError):
-        return (
-            None,
-            None,
-            "use only JSON-serializable functools.partial keyword arguments (no tensors, modules, or callables)",
-        )
-
-    return f"{module}.{qualname}", extracted_kwargs, None
-
-
 class BaseConfig(BaseModel):
     """Base configuration class that validates input parameters against the defined model schema.
 
@@ -427,10 +285,84 @@ class BaseConfig(BaseModel):
         return values
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name.startswith("_") or name in type(self).model_fields:
+        """Validate and store a field, leaving the config unchanged when the value is rejected.
+
+        Pydantic stores the value before the ``mode="after"`` model validators run, so without the rollback a value
+        they reject would stay in the config.
+
+        Args:
+            name: Field or private attribute to assign.
+            value: Value to validate and store.
+
+        Raises:
+            ValueError: If *name* is not a field, or a validator rejects *value*.
+
+        Examples:
+            >>> config = RFDETRNanoConfig()
+            >>> try:
+            ...     config.resolution = (100, 384)
+            ... except ValueError:
+            ...     config.resolution
+            384
+        """
+        if name.startswith("_"):
             super().__setattr__(name, value)
             return
-        raise ValueError(f"Unknown attribute: '{name}'.")
+        if name not in type(self).model_fields:
+            raise ValueError(f"Unknown attribute: '{name}'.")
+        values, fields_set = dict(self.__dict__), set(self.model_fields_set)
+        try:
+            super().__setattr__(name, value)
+        except BaseException:
+            object.__setattr__(self, "__dict__", values)
+            # An assignment only adds names; the live set is kept because callers hold and edit it.
+            self.model_fields_set.intersection_update(fields_set)
+            raise
+
+
+#: Pydantic's lax ``int`` parsing, the conversion a ``resolution`` declared as ``int`` received up to v1.13.
+_LEGACY_RESOLUTION_ADAPTER: TypeAdapter[int] = TypeAdapter(int)
+#: Pydantic's lax parsing of a ``positional_encoding_size``, for reading the grid a checkpoint records as the config
+#: does. It also reads the ``float`` and string resolutions the config still converts, without their warning.
+_SIZE_ADAPTER: TypeAdapter[int | tuple[int, int]] = TypeAdapter(int | tuple[int, int])
+
+
+def _coerce_legacy_resolution(value: Any) -> Any:
+    """Convert an integral ``float`` or a numeric string resolution to an ``int``, warning that this is deprecated.
+
+    Up to v1.13 ``resolution`` was declared as ``int``, so Pydantic turned ``384.0`` and ``"384"`` into ``384``. That
+    conversion is kept until v1.17.0 with a ``FutureWarning``. Any other value, including a ``bool``, a non-integral
+    ``float`` and a string that is not an integer, is returned unchanged for the strict parsing that follows.
+
+    Args:
+        value: The raw resolution supplied to the config.
+
+    Returns:
+        The side length as an ``int`` for a convertible ``float`` or string, else *value* unchanged.
+
+    Examples:
+        >>> import warnings
+        >>> with warnings.catch_warnings():
+        ...     warnings.simplefilter("ignore", FutureWarning)
+        ...     _coerce_legacy_resolution(384.0), _coerce_legacy_resolution("384")
+        (384, 384)
+        >>> _coerce_legacy_resolution(384.5), _coerce_legacy_resolution(True), _coerce_legacy_resolution((320, 448))
+        (384.5, True, (320, 448))
+    """
+    if not isinstance(value, (float, str)):
+        return value
+    try:
+        side = _LEGACY_RESOLUTION_ADAPTER.validate_python(value)
+    except ValidationError:
+        return value
+    # stacklevel=2 points into Pydantic internals; unavoidable with @field_validator in Pydantic v2.
+    warnings.warn(
+        f"resolution={value!r} is a {type(value).__name__}. Passing a float or a string resolution is deprecated since "
+        f"v1.14.0 and will raise an error in v1.17.0. Pass an int ({side}) or a (height, width) pair of ints instead.",
+        FutureWarning,
+        stacklevel=2,
+    )
+    return side
 
 
 class ModelConfig(BaseConfig):
@@ -456,9 +388,19 @@ class ModelConfig(BaseConfig):
             subclass.
         dec_n_points: Deformable attention points per head per level in the decoder. Must be
             provided by concrete subclass.
-        resolution: Square input resolution (pixels). Must be provided by concrete subclass.
-        positional_encoding_size: Side length (in patches) of the sinusoidal positional grid.
-            Must be provided by concrete subclass.
+        dim_feedforward: Hidden width of the decoder feed-forward layers. Defaults to ``2048``.
+        resolution: Input resolution in pixels: a side length for a square input, or ``(height, width)``. Each
+            side of a ``(height, width)`` pair must be divisible by ``patch_size * num_windows``. A pair with equal
+            sides is stored as a single side length. A ``float`` with an integral value (``384.0``) or a numeric
+            string (``"384"``) is converted to an ``int`` with a ``FutureWarning``: this is deprecated since v1.14.0
+            and raises from v1.17.0. A ``bool`` is never a size and raises. Assigned on the config of a built model,
+            it applies to the next ``train()`` or ``evaluate()``; the live weights keep the grid they were built on,
+            and ``predict()`` its default shape, until ``train()`` replaces them. Must be provided by concrete
+            subclass.
+        positional_encoding_size: Size (in patches) of the backbone's positional-embedding grid: a side length for
+            a square grid, or ``(height, width)``. One passed explicitly, or restored from a checkpoint that did not
+            derive it from its resolution, stays when ``resolution`` is assigned later. Must be provided by concrete
+            subclass.
         num_queries: Number of object queries used during inference (and per group during
             training). Defaults to ``300``.
         num_classes: Number of output classes (background-free). Defaults to ``90`` (COCO).
@@ -466,9 +408,35 @@ class ModelConfig(BaseConfig):
             convergence acceleration. ``num_queries * group_detr`` predictions are produced in
             training mode; ``num_queries`` in eval mode. ``num_queries`` must be divisible by
             ``group_detr``. Defaults to ``13``.
-        amp: Enable automatic mixed precision (bfloat16/float16). Defaults to ``True``.
-        compile: Compile the model with ``torch.compile`` for faster throughput. Defaults to
-            ``False``.
+        amp: Deprecated, still accepted: use ``TrainConfig.amp_dtype=None`` instead. Enable
+            automatic mixed precision (bfloat16/float16). Defaults to ``True``. An explicit
+            ``TrainConfig.amp_dtype`` always overrides this field; it is only consulted when
+            ``amp_dtype`` is left at its default and this field is set to ``False``.
+        compile: Compile the model and matcher L1 box cost with ``torch.compile`` on CUDA.
+            Under BF16/FP16 AMP the compiled cost serves the decoder (and auxiliary) layers;
+            encoder-stage matching stays on the eager ``torch.cdist`` path because its predicted
+            boxes are emitted in the reduced precision while targets stay float32. For detection
+            models with ``TrainConfig.multi_scale=False`` (and the defaults
+            ``TrainConfig.square_resize_div_64=True`` and ``cuda_graphs=False``) the model is compiled
+            for the fixed training batch shape (a validation batch of another shape, such as a partial
+            final batch or a different ``TrainConfig.eval_batch_size``, recompiles once) and the default
+            IA-BCE detection losses run layer-batched in one compiled function. Target packing and
+            assignment stay eager, and every other configuration, including segmentation and keypoint
+            models, keeps its dynamic model compile and eager per-layer losses. Detection training on one BF16
+            CUDA device with ``TrainConfig.use_ema=True`` also runs gradient clipping, AdamW and the EMA update
+            as one Triton pass; the advanced training guide lists the exact conditions. Defaults to ``False``.
+        full_step_cuda_graph: Compile and capture a full single-GPU detection training update, including per-exit
+            assignment, losses, backward, AdamW and optional EMA. Requires fixed shapes, one image batch per optimizer
+            step and an ordinary CUDA precision plugin. The first batch of each shape warms up as a real update.
+            Defaults to ``False``.
+        cuda_graphs: Capture and replay the single-GPU detection training forward with CUDA
+            graphs. Removes kernel-launch gaps, so it pays at small batch sizes; at large batch
+            sizes it matches eager and ``compile`` is the better lever. Combined with
+            ``compile=True`` the replay is delegated to Inductor's CUDA graph trees, which
+            stacks both gains at small batch sizes and matches plain compilation at large
+            ones. With ``amp_dtype="fp8"`` and ``compile=False``, uses Transformer Engine's
+            FP8-aware capture instead, requiring fixed resolution and no gradient accumulation.
+            Combining FP8 with both flags stays compile-only. Defaults to ``False``.
         pretrain_weights: Path or URL to pretrained checkpoint. ``None`` trains from scratch.
         device: Target device string (e.g. ``"cuda"``, ``"cpu"``). Auto-detected if not set.
         gradient_checkpointing: Trade compute for memory by checkpointing activations. Defaults
@@ -486,6 +454,7 @@ class ModelConfig(BaseConfig):
     sa_nheads: int
     ca_nheads: int
     dec_n_points: int
+    dim_feedforward: int = Field(default=2048, ge=1)
     num_queries: int = 300
     # ModelConfig is the sole owner of `num_select` for PTL/inference; it is read via `_namespace_from_configs`.
     num_select: int = 300
@@ -493,18 +462,21 @@ class ModelConfig(BaseConfig):
     bbox_reparam: bool = True
     lite_refpoint_refine: bool = True
     layer_norm: bool = True
+    # Deprecated: use TrainConfig.amp_dtype=None instead (see _resolve_amp_dtype). Still accepted.
     amp: bool = True
     num_channels: int = Field(default=3, ge=1)
     num_classes: int = 90
     pretrain_weights: PathLikeStr | None = None
     # torch.device values are accepted at validation time and normalized to string.
     device: str = DEVICE
-    resolution: int
+    resolution: int | tuple[int, int]
     group_detr: int = 13
     gradient_checkpointing: bool = False
     compile: bool = False
+    cuda_graphs: bool = False
+    full_step_cuda_graph: bool = False
     fused_optimizer: bool = True
-    positional_encoding_size: int
+    positional_encoding_size: int | tuple[int, int]
     ia_bce_loss: bool = True
     segmentation_head: bool = False
     depth_head: bool = False
@@ -531,6 +503,143 @@ class ModelConfig(BaseConfig):
         ),
     )
 
+    #: Whether ``num_classes`` holds a count read from a training dataset rather than one the caller assigned.
+    _num_classes_from_dataset: bool = PrivateAttr(default=False)
+    _keypoint_schema_from_dataset: bool = PrivateAttr(default=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Assign a field and record a caller's explicit label-space override."""
+        super().__setattr__(name, value)
+        if name == "num_classes":
+            self._num_classes_from_dataset = False
+        elif name == "num_keypoints_per_class":
+            self._keypoint_schema_from_dataset = False
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        """Copy the config and treat label-space updates as explicit overrides.
+
+        Args:
+            update: Field values to change in the copy, which are not validated.
+            deep: Whether to copy the field values too.
+
+        Returns:
+            The new config.
+
+        Examples:
+            >>> config = ModelConfig.model_construct(num_classes=2)
+            >>> config.model_copy(update={"num_classes": 7}).num_classes
+            7
+        """
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            if "num_classes" in update:
+                copied._num_classes_from_dataset = False
+            if "num_keypoints_per_class" in update:
+                copied._keypoint_schema_from_dataset = False
+        return copied
+
+    def _set_num_classes_from_dataset(self, num_classes: int) -> None:
+        """Assign the class count of a training dataset, which the next dataset may replace."""
+        self.num_classes = num_classes
+        self._num_classes_from_dataset = True
+
+    def _set_keypoint_schema_from_dataset(self, schema: list[int]) -> None:
+        """Assign the current dataset's keypoint slots so the next dataset may replace them."""
+        self.num_keypoints_per_class = schema
+        self._keypoint_schema_from_dataset = True
+
+    @field_validator("patch_size", "num_windows", "positional_encoding_size", mode="before")
+    @classmethod
+    def _reject_boolean_size(cls, value: Any, info: ValidationInfo) -> Any:
+        """Reject a boolean size, or a boolean side of a tuple or list, before Pydantic coerces it to 0 or 1.
+
+        Args:
+            value: The raw size supplied to the config.
+            info: Pydantic's validation context, naming the field.
+
+        Returns:
+            The unchanged value.
+
+        Raises:
+            ValueError: If the value or one of its sides is a Python, NumPy or PyTorch boolean.
+
+        Examples:
+            >>> RFDETRNanoConfig(positional_encoding_size=(20, 28), pretrain_weights=None).positional_encoding_size
+            (20, 28)
+        """
+        sides = value if isinstance(value, (tuple, list)) else (value,)
+        if any(_is_bool(side) for side in sides):
+            raise ValueError(f"{info.field_name} must not be a boolean, got {value!r}.")
+        return value
+
+    @field_validator("patch_size", "num_windows")
+    @classmethod
+    def _require_positive_block_dimension(cls, value: int, info: ValidationInfo) -> int:
+        """Reject a patch size or window count below one, which the resolution checks divide by.
+
+        Args:
+            value: The supplied patch size or windows per side.
+            info: Pydantic's validation context, naming the field.
+
+        Returns:
+            The unchanged value.
+
+        Raises:
+            ValueError: If the value is below one.
+
+        Examples:
+            >>> RFDETRNanoConfig(num_windows=1, pretrain_weights=None).num_windows
+            1
+        """
+        if value < 1:
+            raise ValueError(f"{info.field_name} must be a positive integer, got {value}.")
+        return value
+
+    @field_validator("resolution", mode="before")
+    @classmethod
+    def _parse_resolution(cls, value: Any) -> int | tuple[int, int]:
+        """Parse a resolution before Pydantic can coerce its sides.
+
+        Args:
+            value: The raw resolution supplied to the config.
+
+        Returns:
+            A side length or a pair of side lengths for window divisibility validation.
+
+        Raises:
+            ValueError: If the resolution does not contain positive integer side lengths in a supported form.
+
+        Examples:
+            >>> RFDETRNanoConfig._parse_resolution([320, 448])
+            (320, 448)
+        """
+        value = _coerce_legacy_resolution(value)
+        height, width = as_pair(value)
+        return height if isinstance(value, int) else (height, width)
+
+    @model_validator(mode="after")
+    def _validate_pair_resolution(self) -> "ModelConfig":
+        """Validate window divisibility for pairs and store square pairs as a side length.
+
+        The backbone splits the input into ``num_windows`` x ``num_windows`` windows of whole patches, so each side must
+        be divisible by ``patch_size * num_windows``. An ``int`` resolution is not checked here: it keeps being checked
+        where the model is built and run.
+        """
+        if isinstance(self.resolution, int):
+            return self
+
+        block_size = self.patch_size * self.num_windows
+        height, width = self.resolution
+        if height % block_size != 0 or width % block_size != 0:
+            raise ValueError(
+                f"resolution={self.resolution} must have a positive height and width that are both divisible by "
+                f"patch_size ({self.patch_size}) * num_windows ({self.num_windows}) = {block_size}."
+            )
+        if height == width:
+            # The pair has already been validated. Assigning through Pydantic here would rerun model validators.
+            object.__setattr__(self, "resolution", height)
+        return self
+
     @model_validator(mode="after")
     def _validate_optional_heads(self) -> "ModelConfig":
         enabled = [
@@ -548,14 +657,17 @@ class ModelConfig(BaseConfig):
 
     @model_validator(mode="after")
     def _sync_pe_with_resolution(self) -> "ModelConfig":
-        """Auto-update positional_encoding_size when resolution is explicitly provided.
+        """Keep a derived positional grid in sync when resolution is set or reassigned.
 
         When a user provides a custom ``resolution`` at construction time (e.g., ``RFDETRLarge(resolution=640)``),
         ``positional_encoding_size`` is updated proportionally, provided the class-default PE is formula-derived
-        (``default_pe == default_resolution // patch_size``).
+        (``default_pe == default_resolution // patch_size``). For those classes, a non-positive ``int`` resolution
+        raises ``ValueError`` at config construction when ``positional_encoding_size`` is derived automatically.
 
         Configs with a pretrained-specific PE (e.g., ``RFDETRBaseConfig`` with ``positional_encoding_size=37`` for
         DINOv2's native 518 px grid, while ``resolution=560``) are left unchanged.
+
+        A ``(height, width)`` resolution gives a ``(height, width)`` grid; a square one keeps the ``int`` form.
         """
         if "resolution" not in self.model_fields_set or "positional_encoding_size" in self.model_fields_set:
             return self
@@ -578,7 +690,11 @@ class ModelConfig(BaseConfig):
         # Only update PE when the class default is formula-derived from the class
         # default resolution and patch size.
         if default_pe == default_resolution // default_patch_size:
-            self.positional_encoding_size = self.resolution // self.patch_size
+            height, width = as_pair(self.resolution)
+            pe_height, pe_width = height // self.patch_size, width // self.patch_size
+            # A normal assignment would mark the derived grid as explicit and freeze it on later resolution changes.
+            grid = pe_height if pe_height == pe_width else (pe_height, pe_width)
+            object.__setattr__(self, "positional_encoding_size", grid)
 
         return self
 
@@ -652,9 +768,7 @@ class ModelConfig(BaseConfig):
         # variant default, prevent the published checkpoint from loading cleanly.
         # Includes major architecture knobs, "less obvious" knobs (bbox_reparam,
         # lite_refpoint_refine, layer_norm, two_stage), defense-in-depth for
-        # fields that currently raise hard errors (patch_size, segmentation_head),
-        # and num_channels (loads via heuristic but result isn't real pretrained
-        # weights for the new input domain).
+        # fields that currently raise hard errors (patch_size, segmentation_head).
         breaking_fields: tuple[str, ...] = (
             "encoder",
             "hidden_dim",
@@ -663,6 +777,7 @@ class ModelConfig(BaseConfig):
             "sa_nheads",
             "ca_nheads",
             "dec_n_points",
+            "dim_feedforward",
             "out_feature_indexes",
             "projector_scale",
             "bbox_reparam",
@@ -675,11 +790,9 @@ class ModelConfig(BaseConfig):
             "num_channels",
         )
         # Fields where only an *increase* above the variant default is load-breaking:
-        # num_queries / group_detr add slots whose shape differs — decrease is fine.
-        breaking_on_increase: tuple[str, ...] = (
-            "num_queries",
-            "group_detr",
-        )
+        # group_detr adds groups whose shape differs — decrease is fine. num_queries is not listed: the loader pads
+        # a larger value with freshly initialised slots and warns itself (see load_pretrain_weights).
+        breaking_on_increase: tuple[str, ...] = ("group_detr",)
 
         for name in breaking_fields:
             if name not in fields_set:
@@ -728,8 +841,8 @@ class ModelConfig(BaseConfig):
                 f"defaults in ways that prevent the published pretrained weights "
                 f"({default_pretrain!r}) from loading correctly:\n"
                 f"{lines}\n"
-                "Loading the checkpoint with this configuration will leave significant portions "
-                "of the model randomly initialised, which typically produces lower accuracy. "
+                "Loading the checkpoint with this configuration either fails or leaves significant "
+                "portions of the model randomly initialised, which typically produces lower accuracy. "
                 "To suppress this warning: revert the override(s), pick a variant whose defaults "
                 "match, or pass pretrain_weights=None to acknowledge that you intend to train "
                 "from scratch.",
@@ -745,8 +858,9 @@ class ModelConfig(BaseConfig):
         """Expand and resolve the pretrain_weights path.
 
         Bare filenames (no directory component, e.g. ``rf-detr-base.pth``) are resolved to the model cache directory so
-        weights land in a stable, user-configurable location (``~/.roboflow/models`` by default, or the path set via the
-        ``RF_HOME`` environment variable) instead of CWD.
+        weights land in a stable, user-configurable location instead of CWD. The location follows the resolution order
+        documented on :func:`rfdetr.assets.model_weights.get_model_cache_dir` (``RF_HOME`` and ``ROBOFLOW_HOME`` first,
+        then the XDG cache directory, with an existing ``~/.roboflow/models`` kept only while the XDG one is absent).
 
         Paths that already contain a directory separator (e.g. ``~/models/x.pth``, ``/abs/path/x.pth``,
         ``models/x.pth``) are normalised with ``os.path.realpath`` as before.
@@ -803,8 +917,8 @@ class RFDETRBaseConfig(ModelConfig):
     projector_scale: list[Literal["P3", "P4", "P5"]] = ["P4"]
     out_feature_indexes: list[int] = [2, 5, 8, 11]
     pretrain_weights: PathLikeStr | None = "rf-detr-base.pth"
-    resolution: int = 560
-    positional_encoding_size: int = 37
+    resolution: int | tuple[int, int] = 560
+    positional_encoding_size: int | tuple[int, int] = 37
 
 
 class RFDETRLargeDeprecatedConfig(RFDETRBaseConfig):
@@ -826,8 +940,8 @@ class RFDETRNanoConfig(RFDETRBaseConfig):
     num_windows: int = 2
     dec_layers: int = 2
     patch_size: int = 16
-    resolution: int = 384
-    positional_encoding_size: int = 24
+    resolution: int | tuple[int, int] = 384
+    positional_encoding_size: int | tuple[int, int] = 24
     pretrain_weights: PathLikeStr | None = "rf-detr-nano.pth"
 
 
@@ -838,8 +952,8 @@ class RFDETRSmallConfig(RFDETRBaseConfig):
     num_windows: int = 2
     dec_layers: int = 3
     patch_size: int = 16
-    resolution: int = 512
-    positional_encoding_size: int = 32
+    resolution: int | tuple[int, int] = 512
+    positional_encoding_size: int | tuple[int, int] = 32
     pretrain_weights: PathLikeStr | None = "rf-detr-small.pth"
 
 
@@ -850,8 +964,8 @@ class RFDETRMediumConfig(RFDETRBaseConfig):
     num_windows: int = 2
     dec_layers: int = 4
     patch_size: int = 16
-    resolution: int = 576
-    positional_encoding_size: int = 36
+    resolution: int | tuple[int, int] = 576
+    positional_encoding_size: int | tuple[int, int] = 36
     pretrain_weights: PathLikeStr | None = "rf-detr-medium.pth"
 
 
@@ -870,9 +984,9 @@ class RFDETRLargeConfig(ModelConfig):
     projector_scale: list[Literal["P3", "P4", "P5"]] = ["P4"]
     out_feature_indexes: list[int] = [3, 6, 9, 12]
     num_classes: int = 90
-    positional_encoding_size: int = 704 // 16
+    positional_encoding_size: int | tuple[int, int] = 704 // 16
     pretrain_weights: PathLikeStr | None = "rf-detr-large-2026.pth"
-    resolution: int = 704
+    resolution: int | tuple[int, int] = 704
     # Explicit so populate_args and _build_args_from_configs agree.
     # ModelConfig does not define these fields; without them the legacy path
     # picks up populate_args defaults (num_select=100) while the PTL path falls
@@ -889,8 +1003,8 @@ class RFDETRSegPreviewConfig(RFDETRBaseConfig):
     num_windows: int = 2
     dec_layers: int = 4
     patch_size: int = 12
-    resolution: int = 432
-    positional_encoding_size: int = 36
+    resolution: int | tuple[int, int] = 432
+    positional_encoding_size: int | tuple[int, int] = 36
     num_queries: int = 200
     num_select: int = 200
     pretrain_weights: PathLikeStr | None = "rf-detr-seg-preview.pt"
@@ -905,8 +1019,8 @@ class RFDETRSegNanoConfig(RFDETRBaseConfig):
     num_windows: int = 1
     dec_layers: int = 4
     patch_size: int = 12
-    resolution: int = 312
-    positional_encoding_size: int = 312 // 12
+    resolution: int | tuple[int, int] = 312
+    positional_encoding_size: int | tuple[int, int] = 312 // 12
     num_queries: int = 100
     num_select: int = 100
     pretrain_weights: PathLikeStr | None = "rf-detr-seg-nano.pt"
@@ -921,8 +1035,8 @@ class RFDETRSegSmallConfig(RFDETRBaseConfig):
     num_windows: int = 2
     dec_layers: int = 4
     patch_size: int = 12
-    resolution: int = 384
-    positional_encoding_size: int = 384 // 12
+    resolution: int | tuple[int, int] = 384
+    positional_encoding_size: int | tuple[int, int] = 384 // 12
     num_queries: int = 100
     num_select: int = 100
     pretrain_weights: PathLikeStr | None = "rf-detr-seg-small.pt"
@@ -937,8 +1051,8 @@ class RFDETRSegMediumConfig(RFDETRBaseConfig):
     num_windows: int = 2
     dec_layers: int = 5
     patch_size: int = 12
-    resolution: int = 432
-    positional_encoding_size: int = 432 // 12
+    resolution: int | tuple[int, int] = 432
+    positional_encoding_size: int | tuple[int, int] = 432 // 12
     num_queries: int = 200
     num_select: int = 200
     pretrain_weights: PathLikeStr | None = "rf-detr-seg-medium.pt"
@@ -953,8 +1067,8 @@ class RFDETRSegLargeConfig(RFDETRBaseConfig):
     num_windows: int = 2
     dec_layers: int = 5
     patch_size: int = 12
-    resolution: int = 504
-    positional_encoding_size: int = 504 // 12
+    resolution: int | tuple[int, int] = 504
+    positional_encoding_size: int | tuple[int, int] = 504 // 12
     num_queries: int = 200
     num_select: int = 200
     pretrain_weights: PathLikeStr | None = "rf-detr-seg-large.pt"
@@ -969,8 +1083,8 @@ class RFDETRSegXLargeConfig(RFDETRBaseConfig):
     num_windows: int = 2
     dec_layers: int = 6
     patch_size: int = 12
-    resolution: int = 624
-    positional_encoding_size: int = 624 // 12
+    resolution: int | tuple[int, int] = 624
+    positional_encoding_size: int | tuple[int, int] = 624 // 12
     num_queries: int = 300
     num_select: int = 300
     pretrain_weights: PathLikeStr | None = "rf-detr-seg-xlarge.pt"
@@ -985,8 +1099,8 @@ class RFDETRSeg2XLargeConfig(RFDETRBaseConfig):
     num_windows: int = 2
     dec_layers: int = 6
     patch_size: int = 12
-    resolution: int = 768
-    positional_encoding_size: int = 768 // 12
+    resolution: int | tuple[int, int] = 768
+    positional_encoding_size: int | tuple[int, int] = 768 // 12
     num_queries: int = 300
     num_select: int = 300
     pretrain_weights: PathLikeStr | None = "rf-detr-seg-xxlarge.pt"
@@ -1007,8 +1121,8 @@ class RFDETRKeypointPreviewConfig(RFDETRBaseConfig):
     num_windows: int = 2
     dec_layers: int = 4
     patch_size: int = 12
-    resolution: int = 576
-    positional_encoding_size: int = 576 // 12
+    resolution: int | tuple[int, int] = 576
+    positional_encoding_size: int | tuple[int, int] = 576 // 12
     num_queries: int = 100
     num_select: int = 100
     pretrain_weights: PathLikeStr | None = "rf-detr-keypoint-preview-xlarge.pth"
@@ -1042,11 +1156,17 @@ class TrainConfig(BaseConfig):
     # autograd activation storage, but in-fit validation still shares device memory with the model and optimizer
     # state and needs memory for its own forward outputs. A train batch_size lowered to fit an optimizer step can
     # therefore still unnecessarily shrink eval batches. The `eval_` prefix (not `val_`) matches the other
-    # evaluation-side knobs here (eval_ema_only, eval_max_dets, eval_interval, eval_masks_head_resolution)
+    # evaluation-side knobs here (eval_base_model, eval_max_dets, eval_interval, eval_masks_head_resolution)
     # and reflects that this governs all three eval loaders, not validation alone. Unlike batch_size it
     # accepts no "auto": it is never probed, and an explicit value stays usable even when batch_size="auto"
     # has not been resolved.
     eval_batch_size: int | None = None
+    # Pad every training image's targets to this many rows so the loss keeps one shape across batches. XLA keys
+    # its compiled graph on shapes, and the detection loss is shaped by the ground-truth box count, so on TPU an
+    # unpadded run recompiles whenever a batch presents a new per-image box-count tuple. ``None`` keeps the
+    # variable-length path, which is what CUDA wants. Composes with ``pack_targets``: padding runs first in the
+    # collate seam, so the packer always sees one shape.
+    pad_targets_to: int | None = None
     # Global effective batch size target, divided across devices and nodes. This is a floor, not a cap: the probe
     # only raises grad_accum_steps to *reach* it (see recommend_grad_accum_steps), and never shrinks the micro-batch
     # to hold it. Once the probed micro-batch already meets or exceeds this value, grad_accum_steps stays at 1 and
@@ -1056,9 +1176,11 @@ class TrainConfig(BaseConfig):
     # Auto-batch probe: worst-case assumptions when batch_size="auto".
     auto_batch_max_targets_per_image: int = 100
     auto_batch_ema_headroom: float = 0.7  # scale safe batch by this when use_ema=True (EMA uses extra memory)
-    epochs: int = 100
+    # ge=1: ``epochs=0`` otherwise surfaces as a ZeroDivisionError inside ``configure_optimizers``.
+    epochs: int = Field(default=100, ge=1)
     resume: PathLikeStr | None = None
-    ema_decay: float = 0.993
+    # ``decay * ema + (1 - decay) * weight`` only averages for decay in [0, 1]; outside it the EMA weights diverge.
+    ema_decay: float = Field(default=0.993, ge=0.0, le=1.0)
     ema_tau: int = 100
     # Optional EMA settings in epochs. When set they override ema_decay / ema_tau, resolved at train start from the real
     # number of EMA updates per epoch U (optimizer steps per epoch / ema_update_interval), so they stay correct when the
@@ -1067,14 +1189,17 @@ class TrainConfig(BaseConfig):
     #   tau   = ema_tau_epochs * U
     ema_horizon_epochs: float | None = None
     ema_tau_epochs: float | None = None
-    lr_drop: int = 100
     checkpoint_interval: int = Field(default=10, ge=1)
     skip_best_epochs: int = Field(default=0, ge=0)
     smooth_alpha: float = 0.0
-    warmup_epochs: float = 0.0
-    lr_vit_layer_decay: float = 0.8
-    lr_component_decay: float = 0.7
-    drop_path: float = 0.0
+    # ge=0: a negative value shifts the managed LR schedule so it starts part-way through its decay.
+    warmup_epochs: float = Field(default=0.0, ge=0.0)
+    # A negative ViT decay alternates the learning-rate sign across layers; zero partially freezes the encoder.
+    lr_vit_layer_decay: float = Field(default=0.8, gt=0.0)
+    # Zero intentionally freezes the encoder and decoder learning rates; a negative value reverses the decoder update.
+    lr_component_decay: float = Field(default=0.7, ge=0.0)
+    # [0, 1): ``drop_path=1.0`` divides by a zero keep probability and turns every drop-path layer output into NaN.
+    drop_path: float = Field(default=0.0, ge=0.0, lt=1.0)
     cls_loss_coef: float = 1.0
     depth_loss_coef: float = Field(default=5.0, ge=0.0)
     pinhole_loss_coef: float = Field(default=1.0, ge=0.0)
@@ -1092,15 +1217,17 @@ class TrainConfig(BaseConfig):
     keypoint_visible_loss_coef: float = 0
     keypoint_nll_loss_coef: float = 0
     keypoint_oks_sigmas: list[float] | None = None
-    dataset_file: Literal["coco", "o365", "roboflow", "yolo"] = "roboflow"
+    # "webdataset" streams pre-packed tar shards instead of loose image files; see
+    # rfdetr.datasets.webdataset for the packer and the sizing contract it imposes on the loaders.
+    dataset_file: DatasetFile = "roboflow"
     square_resize_div_64: bool = True
     dataset_dir: PathLikeStr | None
     output_dir: PathLikeStr = "output"
+    # See MultiScale: "per-batch" (default) / "per-sample" / "off"; True and False alias "per-batch" and "off".
     # XLA/TPU: every distinct (H, W) triggers a separate graph compilation. Set multi_scale=False
     # for a static shape (zero recompilations after the first batch) when training on TPU.
-    multi_scale: bool = True
+    multi_scale: MultiScale = MultiScale.PER_BATCH
     expanded_scales: bool = True
-    do_random_resize_via_padding: bool = False
     use_ema: bool = True
     ema_update_interval: int = 1
     # Validation-only: also evaluate the base model, on top of the model validation already forwards
@@ -1122,22 +1249,27 @@ class TrainConfig(BaseConfig):
     # accumulator and always follows validation_step's own forward — under the default that is the EMA
     # model, which now agrees with the mAP under the same key.
     eval_base_model: bool = False
-    # Deprecated: superseded by eval_base_model (removal in v1.13). Evaluating only the EMA model is now
-    # the default, so this no-op flag remains through the 0.3-cycle deprecation window; setting it emits a
-    # FutureWarning. It still requires use_ema=True and contradicts eval_base_model=True.
-    eval_ema_only: bool = False
     # ``"auto"`` picks workers from the CPU count and the shared-memory budget (see
     # rfdetr.training.throughput.recommend_dataloader_settings); an integer is used as given.
     num_workers: int | Literal["auto"] = 2
     weight_decay: float = 1e-4
-    amp_dtype: Literal["auto", "bf16", "fp16"] = Field(
-        default="auto",
+    amp_dtype: AmpDtype = Field(
+        default=_AMP_DTYPE_DEFAULT,
         description=(
-            "Mixed-precision autocast dtype. "
-            "'auto' selects bf16-mixed on Ampere+ CUDA, fp16 otherwise. "
-            "'bf16' forces bfloat16 (falls back to fp16 with a warning if unsupported). "
-            "'fp16' forces fp16. "
-            "Has no effect when model_config.amp=False or when training on CPU."
+            "Mixed-precision training precision. Sole live authority for AMP enable+dtype; see "
+            "_resolve_amp_dtype for the deprecated ModelConfig.amp fold-in. "
+            "None disables autocast (full fp32). "
+            "On TPU, 'auto' and 'bf16' select XLA's bf16-true precision. "
+            "Elsewhere, 'auto' selects bf16-mixed on CUDA GPUs with native bf16 (Ampere and newer) and fp16 otherwise, "
+            "including pre-Ampere GPUs such as the T4 and V100, where bf16 is only emulated. "
+            "'bf16' selects bfloat16 (with a warning where it is only emulated; falls back to fp16 with a warning if "
+            "unsupported). "
+            "'fp16' selects fp16 on supported CUDA/MPS backends. "
+            "Explicit XLA uses full fp32 until CPU/GPU PJRT BF16 execution is verified. "
+            "'fp8' uses Lightning's Transformer Engine precision plugin and requires a supported NVIDIA GPU; "
+            "an explicit 'fp8' is honored even if the deprecated ModelConfig.amp=False. "
+            "Any non-default value here always wins over the deprecated ModelConfig.amp. "
+            "The direct CPU accelerator always uses full fp32."
         ),
     )
     best_model_metric: Literal["map", "mar"] = Field(
@@ -1169,6 +1301,46 @@ class TrainConfig(BaseConfig):
     eval_max_dets: int = 500
     eval_interval: int = 1
     log_per_class_metrics: bool = False
+    min_class_support: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Minimum ground-truth instances a class needs in the evaluated split to count toward the gated "
+            "'<split>/mAP_50_95_gated' (and its 'ema_' / 'segm_' variants) and toward the macro-F1 that the "
+            "confidence-threshold sweep maximises. With log_per_class_metrics=True, classes below the floor are still "
+            "reported per class (table rows with a Support column, and AP keys). When above "
+            "0 and best_model_metric='map', best-checkpoint selection and early stopping monitor the gated metric, "
+            "so a class with a handful of instances cannot swing model selection; keypoint models keep their ungated "
+            "OKS monitor. 0 disables gating."
+        ),
+    )
+    class_agnostic_eval: bool = Field(
+        default=False,
+        description=(
+            "Also evaluate validation and test boxes with every label collapsed to one class, logged as "
+            "'<split>/mAP_50_95_agnostic' and '<split>/mAP_50_agnostic'. Separates localisation quality from "
+            "classification quality. Adds a second box-metric accumulation to every evaluation: one more host copy "
+            "of the boxes, scores and ground truth, and one more all_gather per list state under DDP. It is never "
+            "streamed, even with eval_backend='hotcoco_streaming'. The agnostic rows come from the class-aware "
+            "top-num_select query x class selection, de-duplicated per query afterwards; queries displaced by a "
+            "neighbour's extra labels are not recovered, so agnostic recall can read lower than a selection made "
+            "directly over queries."
+        ),
+    )
+    eval_backend: CocoEvalBackend = Field(
+        default="vernier",
+        description=(
+            "COCO evaluation backend used for validation and test mAP. All of them ship with 'rfdetr[train]' and "
+            "produce identical metrics; 'vernier' is the default and computes fastest, both several times "
+            "faster than 'faster_coco_eval', the previous evaluator. 'ufcoco' selects ultrafast-pycocotools. "
+            "'hotcoco_streaming' is the same evaluator as 'hotcoco' in a different execution mode, best-effort with a "
+            "fallback to 'hotcoco': it matches each validation batch as it arrives, which shortens the end-of-epoch "
+            "evaluation but costs more CPU time in total. It keeps the stored evaluation state for the fallback "
+            "and adds the stream's matching state during the epoch, but skips the full COCO dataset build at the "
+            "end; peak memory has not been measured. It applies to single-process runs and otherwise evaluates in "
+            "one batch like 'hotcoco'."
+        ),
+    )
     # Segmentation only. Skip upsampling predicted masks to full image resolution during
     # validation/test, returning them at the mask head's native (lower) resolution instead —
     # cheaper, but ground-truth masks must then be compared at that same lower resolution
@@ -1189,8 +1361,27 @@ class TrainConfig(BaseConfig):
     # stop the run at fit start, and so does a switch the DataLoader workers do not share.
     aug_off_names: list[str] = []
     aug_off_last_epochs: int = 0
+    # Opt-in, training split only. A failed image read (missing, truncated or I/O-failed file) is retried, and an
+    # image that stays unreadable is replaced by the next readable sample and logged as an error, so one bad file
+    # does not end the run. False (the default) raises on the first failed read. Validation and test splits always
+    # raise. Applies to COCO-format and YOLO datasets only, not WebDataset shards. A YOLO dataset scans image headers
+    # once while it is built; a file that goes bad later is handled by the read-time substitution. See
+    # docs/learn/train/training-parameters.md for the retry behaviour.
+    skip_unreadable_images: bool = False
     augmentation_backend: AugmentationBackend | Literal["cpu", "auto"] = "cpu"
     save_dataset_grids: bool = False
+
+    @field_validator("multi_scale", mode="before")
+    @classmethod
+    def _coerce_multi_scale(cls, v: Any) -> Any:
+        """Map the boolean spellings to members: ``True`` is ``"per-batch"`` (the old default), ``False`` is
+        ``"off"``."""
+        return MultiScale.from_value(v) if isinstance(v, bool) else v
+
+    @field_serializer("multi_scale")
+    def _serialize_multi_scale(self, value: MultiScale) -> str:
+        """Serialize the mode to its plain string value so ``model_dump`` stays JSON-safe."""
+        return value.value
 
     @field_validator("augmentation_backend", mode="before")
     @classmethod
@@ -1235,11 +1426,14 @@ class TrainConfig(BaseConfig):
     notes: Optional[Any] = Field(
         default=None,
         description=(
-            "User-defined provenance metadata embedded in best-model .pth checkpoints "
-            "under checkpoint['args']['notes'] and in exported ONNX files under the "
-            "'rfdetr_notes' metadata property. Accepts any JSON-serialisable value "
-            "(string, dict, list, int, float, bool). String values are stored verbatim; "
-            "all other types are JSON-encoded."
+            "User-defined provenance metadata embedded in best-model .pth and Lightning .ckpt "
+            "checkpoints under checkpoint['args']['notes'], and in the metadata of an exported artifact "
+            "for a format that carries it (see 'Read Embedded Notes' in the export docs). "
+            "Accepts any JSON-serialisable value (string, dict, list, int, float, bool). "
+            "Checkpoints store the value as-is; a "
+            "Lightning .ckpt additionally replaces a value a weights-only torch.load cannot "
+            "read with its repr() (and warns) so Trainer.fit(ckpt_path=...) can still resume. "
+            "Exports store string values verbatim and JSON-encode all other types."
         ),
     )
 
@@ -1262,10 +1456,11 @@ class TrainConfig(BaseConfig):
         Mixed precision is a best-effort speed/memory optimisation, so an invalid request degrades to the auto-selected
         dtype rather than failing the whole training run.
         """
-        if value not in ("auto", "bf16", "fp16"):
+        if value not in (None, "auto", "bf16", "fp16", "fp8"):
             # stacklevel=2 points into Pydantic internals; unavoidable with @field_validator in Pydantic v2.
             warnings.warn(
-                f"Unknown amp_dtype={value!r}; expected one of 'auto', 'bf16', 'fp16'. Falling back to 'auto'.",
+                f"Unknown amp_dtype={value!r}; expected None or one of 'auto', 'bf16', 'fp16', 'fp8'. "
+                "Falling back to 'auto'.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -1275,7 +1470,11 @@ class TrainConfig(BaseConfig):
     # Promoted from populate_args() — PTL migration (T4-2).
     # device is intentionally absent: PTL auto-detects accelerator via Trainer(accelerator="auto").
     accelerator: str = "auto"
-    clip_max_norm: float = 0.1
+    # ge=0.0 keeps 0.0 as the documented "clipping off" value while rejecting negatives at
+    # construction time. Both consumers gate clipping behind ``> 0`` —
+    # RFDETRModelModule._clip_manual_optimization_gradients and FusedAdamWEMA (which maps any non-positive norm to
+    # math.inf) — so a negative value would otherwise train unclipped for the whole run without raising or warning.
+    clip_max_norm: float = Field(default=0.1, ge=0.0)
     seed: int | None = None
     sync_bn: bool = False
     # strategy maps to PTL Trainer(strategy=...). Common values: "auto", "ddp",
@@ -1285,13 +1484,13 @@ class TrainConfig(BaseConfig):
     # num_nodes maps to PTL Trainer(num_nodes=...) for multi-machine training.
     # Single-machine DDP users should leave this at 1 (the default).
     num_nodes: int = 1
+    # Deprecated: no runtime consumer since the PTL migration — eval precision follows amp_dtype
+    # (see _warn_deprecated_fp16_eval). Still accepted so existing configs keep loading.
     fp16_eval: bool = False
     lr_scheduler: str | Callable[..., SchedulerType] = "step"
     lr_scheduler_kwargs: dict[str, Any] = Field(default_factory=dict)
     lr_scheduler_interval: Literal["step", "epoch"] = "step"
     lr_scheduler_monitor: str = "val/loss"
-    # Deprecated aux LR knobs — kept for one cycle; folded into lr_scheduler_kwargs (see _map_deprecated_lr_fields).
-    lr_min_factor: float = 0.0
     optimizer: str | Callable[..., Optimizer] = "adamw"
     optimizer_kwargs: dict[str, Any] = Field(default_factory=dict)
     dont_save_weights: bool = False
@@ -1315,6 +1514,7 @@ class TrainConfig(BaseConfig):
     # No "auto" here: unlike val/loss, nothing (schedulers, callbacks) monitors test/loss, and
     # trainer.test() runs once rather than every epoch, so consumer-based auto-detection doesn't apply.
     compute_test_loss: bool = True
+    uint8_transfer: bool = False
     pin_memory: bool | None = None
     persistent_workers: bool | None = None
     prefetch_factor: int | None = None
@@ -1370,6 +1570,18 @@ class TrainConfig(BaseConfig):
         """Validate eval_batch_size is None (inherit the train batch size) or >= 1."""
         if v is not None and v < 1:
             raise ValueError("eval_batch_size must be >= 1 when provided.")
+        return v
+
+    @field_validator("pad_targets_to", mode="after")
+    @classmethod
+    def validate_pad_targets_to(cls, v: int | None) -> int | None:
+        """Validate pad_targets_to is None (keep the variable-length path) or >= 1.
+
+        Catches a non-positive value at construction instead of at the first DataLoader collate, which can run inside a
+        worker process.
+        """
+        if v is not None and v < 1:
+            raise ValueError("pad_targets_to must be a positive integer when provided.")
         return v
 
     @field_validator(
@@ -1499,53 +1711,39 @@ class TrainConfig(BaseConfig):
         """Whether validation evaluates the raw (non-averaged) weights, not only the EMA weights.
 
         ``True`` when ``eval_base_model`` is set, or when diagnostics are on with ``evaluate_raw_weights`` (the default)
-        and EMA is in use and the deprecated ``eval_ema_only`` did not ask for EMA-only evaluation. In that case
-        ``val/mAP_*`` reports the raw weights and ``val/ema_mAP_*`` the EMA weights; otherwise ``val/mAP_*`` is a copy
-        of ``val/ema_mAP_*``.
+        and EMA is in use. In that case ``val/mAP_*`` reports the raw weights and ``val/ema_mAP_*`` the EMA weights;
+        otherwise ``val/mAP_*`` is a copy of ``val/ema_mAP_*``.
         """
         if self.eval_base_model:
             return True
         diag = self.diagnostics
-        return bool(diag.enabled and diag.evaluate_raw_weights and self.use_ema and not self.eval_ema_only)
+        return bool(diag.enabled and diag.evaluate_raw_weights and self.use_ema)
 
     @model_validator(mode="after")
-    def validate_eval_ema_only(self) -> "TrainConfig":
-        """``eval_ema_only`` has no EMA model to evaluate without ``use_ema=True``, and contradicts ``eval_base_model``.
-
-        The flag is deprecated (see ``_warn_deprecated_eval_ema_only``) but still validated: absorbing a contradictory
-        pair into the no-op alias would leave one of the two settings silently without effect.
-        """
-        if self.eval_ema_only and not self.use_ema:
-            raise ValueError("eval_ema_only=True requires use_ema=True.")
-        if self.eval_ema_only and self.eval_base_model:
+    def validate_fp8_batch_size(self) -> "TrainConfig":
+        """Require an explicit FP8 micro-batch until auto-sizing probes converted layers."""
+        if self.amp_dtype == "fp8" and self.batch_size == "auto":
             raise ValueError(
-                "eval_ema_only=True contradicts eval_base_model=True. Drop the deprecated eval_ema_only: "
-                "evaluating only the selected model is now the default."
+                "FP8 training requires an explicit integer batch_size: automatic batch sizing does not "
+                "probe Transformer Engine layers. Choose batch_size manually or use amp_dtype='bf16'/'fp16'."
             )
         return self
 
     @model_validator(mode="before")
     @classmethod
-    def _warn_deprecated_eval_ema_only(cls, data: Any) -> Any:
-        """Warn that ``eval_ema_only`` is superseded by the default single-model evaluation policy.
+    def _warn_deprecated_fp16_eval(cls, data: Any) -> Any:
+        """Warn that ``fp16_eval`` is inert and superseded by ``amp_dtype``.
 
-        Legacy input that contains ``eval_ema_only`` without the new ``eval_base_model`` field is migrated to the
-        equivalent old base-plus-EMA policy and warns. New dumps contain both fields, so reloading them stays silent.
+        The flag has had no runtime consumer since the PTL migration, so it is warned about rather than migrated: a
+        config carrying it already trains and evaluates at the precision ``amp_dtype`` resolves to. A default ``False``
+        is skipped silently so reloading a dumped config (which always carries the field) never warns.
         """
         if not isinstance(data, dict):
             return data
-        if "eval_ema_only" not in data:
-            return data
-        if "eval_base_model" in data and not data["eval_base_model"]:
-            return data
-        data = dict(data)
-        if "eval_base_model" not in data:
-            data["eval_base_model"] = not bool(data["eval_ema_only"])
-        if data.get("eval_ema_only") is not None:
+        if data.get("fp16_eval"):
             warnings.warn(
-                "eval_ema_only is deprecated. New configurations evaluate only the selected model "
-                "(EMA when use_ema=True) by default; legacy configurations are migrated from this flag. "
-                "Set eval_base_model=True to also evaluate the base model.",
+                "fp16_eval is deprecated and has no effect; evaluation precision follows amp_dtype. "
+                "Set amp_dtype='fp16' to evaluate in fp16.",
                 FutureWarning,
                 stacklevel=2,
             )
@@ -1597,65 +1795,6 @@ class TrainConfig(BaseConfig):
                     f"{{{allowed}}}; unknown key(s): {unknown_keys}."
                 )
         return self
-
-    @model_validator(mode="before")
-    @classmethod
-    def _map_deprecated_lr_fields(cls, data: Any) -> Any:
-        """Fold the deprecated ``lr_drop`` / ``lr_min_factor`` fields into ``lr_scheduler_kwargs``.
-
-        These loose knobs are deprecated in favor of ``lr_scheduler_kwargs``. When either is supplied with a non-default
-        value for a managed preset (``"step"`` / ``"cosine"``), it is copied into ``lr_scheduler_kwargs`` (without
-        overriding an explicit kwarg) and a ``FutureWarning`` is emitted. Default values are ignored silently so round-
-        tripping a dumped config (which always carries these fields) never warns. For explicit (dotted-path / callable)
-        schedulers the deprecated fields are preset-specific and left untouched.
-        """
-        if not isinstance(data, dict):
-            return data
-        # Only managed presets consume these knobs; default lr_scheduler ("step") is managed.
-        if not _is_managed_scheduler_name(data.get("lr_scheduler", "step")):
-            # Explicit / callable scheduler: these preset knobs are inert. Warn (never fold) when a non-default
-            # value is set so a stale lr_drop / lr_min_factor carried over from a managed config is not silently
-            # dropped — a reproducibility footgun when migrating a saved config to an explicit scheduler.
-            for field_name in _DEPRECATED_LR_FIELD_KWARGS:
-                if field_name in data and data[field_name] != cls.model_fields[field_name].default:
-                    warnings.warn(
-                        f"{field_name} is ignored for the explicit (non-managed) lr_scheduler "
-                        f"{data.get('lr_scheduler')!r}; it only applies to the managed 'step'/'cosine' presets.",
-                        FutureWarning,
-                        stacklevel=2,
-                    )
-            return data
-        kwargs = dict(data.get("lr_scheduler_kwargs") or {})
-        for field_name, kwarg_name in _DEPRECATED_LR_FIELD_KWARGS.items():
-            if field_name not in data:
-                continue
-            # A default value (common when reloading a dumped config) is a no-op: the managed builder falls back to
-            # the same default. Skip silently so serialization round-trips don't emit spurious deprecation warnings.
-            if data[field_name] == cls.model_fields[field_name].default:
-                continue
-            # Already migrated: a dumped config carries both the top-level field and the folded kwarg. If the kwarg
-            # already holds this value, the field adds nothing — skip silently so migrated-config reloads never warn.
-            if kwargs.get(kwarg_name) == data[field_name]:
-                continue
-            # Both set to different values: the kwarg wins (setdefault below is a no-op). Say so explicitly rather
-            # than implying the deprecated field was migrated, which would mislead — the field value is discarded.
-            if kwarg_name in kwargs:
-                warnings.warn(
-                    f"{field_name}={data[field_name]!r} is ignored because lr_scheduler_kwargs already sets "
-                    f"{kwarg_name!r}={kwargs[kwarg_name]!r} (the kwarg wins); remove the deprecated {field_name}.",
-                    FutureWarning,
-                    stacklevel=2,
-                )
-                continue
-            warnings.warn(
-                f"{field_name} is deprecated; pass it via lr_scheduler_kwargs={{'{kwarg_name}': ...}} instead.",
-                FutureWarning,
-                stacklevel=2,
-            )
-            kwargs[kwarg_name] = data[field_name]
-        if kwargs:
-            data["lr_scheduler_kwargs"] = kwargs
-        return data
 
     @model_validator(mode="before")
     @classmethod
@@ -1813,3 +1952,47 @@ class KeypointTrainConfig(TrainConfig):
     keypoint_nll_loss_coef: float = 1.0
     smooth_alpha: float = 0.5
     skip_best_epochs: int = Field(default=10, ge=0)
+
+
+def _resolve_amp_dtype(model_config: ModelConfig, train_config: TrainConfig, *, warn_legacy: bool = True) -> AmpDtype:
+    """Resolve the effective mixed-precision mode from the training and (deprecated) model settings.
+
+    ``TrainConfig.amp_dtype`` is the live authority. The deprecated ``ModelConfig.amp`` toggle is consulted only as a
+    fallback, so a caller that sets ``amp_dtype`` never has it silently overridden by a stale ``amp=False`` carried in
+    a model config.
+
+    "Set" means holding a non-default value, not ``model_fields_set`` membership: a config reloaded from
+    ``training_config.json`` carries every field explicitly, which would otherwise make the legacy toggle inert after a
+    single save/load round-trip.
+
+    Args:
+        model_config: Architecture configuration, read only for the deprecated ``amp`` toggle.
+        train_config: Training configuration holding the authoritative ``amp_dtype``.
+        warn_legacy: Emit the deprecation warning when the legacy toggle supplies the result.
+
+    Returns:
+        The effective ``amp_dtype``; ``None`` means run in full fp32.
+
+    Examples:
+        >>> from rfdetr.config import RFDETRNanoConfig, TrainConfig, _resolve_amp_dtype
+        >>> _resolve_amp_dtype(RFDETRNanoConfig(), TrainConfig(dataset_dir="data"))
+        'auto'
+        >>> _resolve_amp_dtype(RFDETRNanoConfig(), TrainConfig(dataset_dir="data", amp_dtype="bf16"))
+        'bf16'
+        >>> import warnings
+        >>> with warnings.catch_warnings():
+        ...     warnings.simplefilter("ignore", FutureWarning)
+        ...     _resolve_amp_dtype(RFDETRNanoConfig(amp=False), TrainConfig(dataset_dir="data")) is None
+        True
+    """
+    if train_config.amp_dtype != _AMP_DTYPE_DEFAULT:
+        return train_config.amp_dtype
+    if not model_config.amp:
+        if warn_legacy:
+            warnings.warn(
+                "ModelConfig.amp is deprecated; pass amp_dtype=None to the training config instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
+        return None
+    return train_config.amp_dtype
