@@ -99,6 +99,7 @@ class DiagnosticsCallback(Callback):
         self._t_val_start = 0.0
         self._val_wall = 0.0
         self._clip_val: float | None = None
+        self._collect_predictions: bool = bool(config.validation_metrics or config.dump_predictions)
 
     # ------------------------------------------------------------------ helpers
 
@@ -131,6 +132,13 @@ class DiagnosticsCallback(Callback):
         epoch = int(trainer.current_epoch) + 1
         last = isinstance(trainer.max_epochs, int) and trainer.max_epochs > 0 and epoch >= trainer.max_epochs
         return epoch % interval == 0 or last
+
+    def _is_dump_epoch(self, trainer: Any) -> bool:
+        if not self.config.dump_predictions:
+            return False
+        epoch = int(trainer.current_epoch)
+        last = isinstance(trainer.max_epochs, int) and trainer.max_epochs > 0 and epoch + 1 >= trainer.max_epochs
+        return epoch % self.config.dump_every_n_epochs == 0 or last
 
     # ------------------------------------------------------------------ lightning: setup and metadata
 
@@ -281,6 +289,9 @@ class DiagnosticsCallback(Callback):
         if not self.config.enabled:
             return
         self._store = _Store()
+        self._collect_predictions = bool(
+            self._is_metric_epoch(trainer) and (self.config.validation_metrics or self._is_dump_epoch(trainer))
+        )
         self._t_val_start = time.perf_counter()
 
     def observe_predictions(
@@ -301,7 +312,7 @@ class DiagnosticsCallback(Callback):
                     targets: The same targets converted to original-image pixels by ``COCOEvalCallback``.
                     batch: The ``(samples, targets)`` batch, for the model-input size.
         """
-        if not (self.config.enabled and self.config.validation_metrics) or not raw_targets:
+        if not (self.config.enabled and self._collect_predictions) or not raw_targets:
             return
         t0 = time.perf_counter()
         with torch.no_grad():
@@ -428,7 +439,7 @@ class DiagnosticsCallback(Callback):
                     losses = {k: float(v.item()) / n for k, v in store.loss_sum[track].items()}
                     entry["loss"] = losses
                     scalars.update({f"val_diag/{track}/loss/{k}": v for k, v in losses.items()})
-                if cfg.dump_predictions and int(trainer.current_epoch) % cfg.dump_every_n_epochs == 0:
+                if self._is_dump_epoch(trainer):
                     path = dumps.write_prediction_dump(
                         self.output_dir,
                         int(trainer.current_epoch),

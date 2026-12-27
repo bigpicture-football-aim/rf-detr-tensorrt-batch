@@ -227,6 +227,27 @@ def test_dump_every_n_epochs_and_switch(tmp_path) -> None:
     assert not (tmp_path / "off" / "val_predictions").exists()
 
 
+def test_dump_always_writes_final_epoch_even_without_validation_metrics(tmp_path) -> None:
+    h = _Harness(tmp_path, validation_metrics=False, validation_loss=False, dump_every_n_epochs=3)
+    h.trainer.max_epochs = 5
+    h.run_epoch(0)
+    h.run_epoch(1)
+    assert h.callback._collect_predictions is False
+    h.run_epoch(4)  # final epoch (4 % 3 != 0) must still dump for downstream run comparisons
+    names = sorted(p.name for p in (tmp_path / "val_predictions").glob("epoch_*"))
+    assert names == [
+        "epoch_000_ema.json.gz",
+        "epoch_000_raw.json.gz",
+        "epoch_004_ema.json.gz",
+        "epoch_004_raw.json.gz",
+    ]
+    assert (tmp_path / "val_predictions" / "val_ground_truth.json.gz").exists()
+    records = read_epoch_records(tmp_path / "epoch_diagnostics.jsonl")
+    assert "metrics" not in records[0]["validation"]["ema"]
+    assert records[1]["validation"] == {"raw_vs_ema": None}
+    assert records[2]["validation"]["ema"]["dump"].endswith("epoch_004_ema.json.gz")
+
+
 def test_disabled_callback_does_nothing(tmp_path) -> None:
     h = _Harness(tmp_path, enabled=False)
     h.run_epoch(0)
