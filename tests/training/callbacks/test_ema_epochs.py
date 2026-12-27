@@ -15,7 +15,6 @@ from pydantic import ValidationError
 
 from rfdetr.config import TrainConfig
 from rfdetr.training.callbacks.ema import RFDETREMACallback, resolve_ema_settings
-from rfdetr.utilities.logger import get_logger
 
 
 def _trainer(batches: float = 345, accumulate: int = 1) -> SimpleNamespace:
@@ -79,15 +78,13 @@ class TestCallbackResolution:
         _start(resumed, resumed_trainer)
         assert (resumed.resolved_decay, resumed.resolved_tau) == (first.resolved_decay, first.resolved_tau)
 
-    def test_logs_the_resolved_values_once_at_info(self, monkeypatch, caplog) -> None:
-        monkeypatch.setattr(get_logger(), "propagate", True)
+    def test_logs_the_resolved_values_once_at_info(self, caplog) -> None:
         callback = RFDETREMACallback(horizon_epochs=10)
         with caplog.at_level(logging.INFO, logger="rf-detr"):
             _start(callback, _trainer())
         assert sum("[ema]" in record.message for record in caplog.records) == 1
 
-    def test_unknown_epoch_length_is_ignored_with_a_warning(self, monkeypatch, caplog) -> None:
-        monkeypatch.setattr(get_logger(), "propagate", True)
+    def test_unknown_epoch_length_is_ignored_with_a_warning(self, caplog) -> None:
         callback = RFDETREMACallback(decay=0.99, horizon_epochs=10)
         with caplog.at_level(logging.WARNING, logger="rf-detr"):
             _start(callback, _trainer(batches=float("inf")))

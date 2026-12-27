@@ -64,7 +64,7 @@ class FullStepGraph:
         ema_parameters: Iterable[Tensor],
         ema_buffers: Iterable[Tensor],
         ema_decay: float,
-        ema_tau: int,
+        ema_tau: float,
         *,
         autocast_dtype: torch.dtype | None,
     ) -> None:

@@ -706,21 +706,20 @@ def probe_shape(model_config: ModelConfig, train_config: TrainConfig) -> int | t
     area ``(height, width)`` over all canvases and, with multi-scale, all their multi-scale shapes.
     """
     multi_scale = MultiScale.from_value(getattr(train_config, "multi_scale", False))
-    do_random_resize = getattr(train_config, "do_random_resize_via_padding", False)
     expanded_scales = getattr(train_config, "expanded_scales", True)
     patch_size = getattr(model_config, "patch_size", 14)
     num_windows = getattr(model_config, "num_windows", 4)
     canvases = getattr(train_config, "canvas_shapes", None)
     if canvases:
-        shapes = [tuple(c) for c in canvases]
-        if multi_scale is not MultiScale.OFF and not do_random_resize:
+        shapes = [(int(c[0]), int(c[1])) for c in canvases]
+        if multi_scale is MultiScale.PER_BATCH:
             shapes += [
                 s
                 for c in canvases
-                for s in compute_multi_scale_shapes(tuple(c), expanded_scales, patch_size, num_windows)
+                for s in compute_multi_scale_shapes((int(c[0]), int(c[1])), expanded_scales, patch_size, num_windows)
             ]
         return max(shapes, key=lambda s: s[0] * s[1])
-    if multi_scale is not MultiScale.OFF and not do_random_resize:
+    if multi_scale is MultiScale.PER_BATCH:
         scales = compute_multi_scale_scales(model_config.resolution, expanded_scales, patch_size, num_windows)
         return max(scales, key=lambda scale: math.prod(as_pair(scale))) if scales else model_config.resolution
     return model_config.resolution
@@ -1022,12 +1021,14 @@ def resolve_auto_batch_config(
     if not isinstance(memory_fraction, (int, float)) or isinstance(memory_fraction, bool):
         memory_fraction = None
     probe_report = ProbeReport()
+    memory_reporter: CudaMemoryReporter | None = None
     memory_kwargs: dict[str, Any] = {}
     if memory_fraction is not None:
         # Peak-bounded search: the shadow copy of the trainable parameters the probe holds stands in for the EMA
         # copy real training keeps, so no separate EMA headroom or safety margin is applied on top of the fraction.
+        memory_reporter = CudaMemoryReporter(device)
         memory_kwargs = {
-            "memory_reporter": CudaMemoryReporter(device),
+            "memory_reporter": memory_reporter,
             "memory_fraction": float(memory_fraction),
             "report": probe_report,
         }
@@ -1119,7 +1120,12 @@ def resolve_auto_batch_config(
             100 * memory_fraction,
         )
     eval_batch_size = None
-    if memory_fraction is not None and getattr(train_config, "auto_eval_batch_size", False):
+    if (
+        memory_fraction is not None
+        and memory_reporter is not None
+        and probe_report.total_bytes is not None
+        and getattr(train_config, "auto_eval_batch_size", False)
+    ):
         eval_batch_size = probe_eval_batch(
             model_context.model,
             device=device,
@@ -1127,7 +1133,7 @@ def resolve_auto_batch_config(
             amp=amp_enabled,
             autocast_dtype=probe_autocast_dtype,
             num_channels=getattr(model_config, "num_channels", 3),
-            memory_reporter=CudaMemoryReporter(device),
+            memory_reporter=memory_reporter,
             memory_fraction=float(memory_fraction),
             training_state_bytes=4 * module_state_bytes(model_context.model),
         )

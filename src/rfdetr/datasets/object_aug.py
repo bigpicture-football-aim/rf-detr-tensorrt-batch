@@ -55,17 +55,21 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from functools import cache
-from typing import Any
+from typing import Any, Literal, cast, overload
 
 import numpy as np
+from numpy.typing import NDArray
 
 try:
     import albumentations as alb
 except ImportError:  # pragma: no cover - exercised only without the augment extra
     alb = None
 
+cv2: Any
 try:
-    import cv2
+    import cv2 as _cv2
+
+    cv2 = _cv2
 except ImportError:  # pragma: no cover
     cv2 = None
 
@@ -91,35 +95,44 @@ def _scale_pair(input_scale: float | Sequence[float]) -> tuple[float, float]:
     return pair
 
 
-def _class_set(class_ids: Sequence[int] | None, name: str, required: bool) -> frozenset[int] | None:
+@overload
+def _class_set(class_ids: Sequence[int] | int | None, name: str, required: Literal[True]) -> frozenset[int]: ...
+
+
+@overload
+def _class_set(class_ids: Sequence[int] | int | None, name: str, required: Literal[False]) -> frozenset[int] | None: ...
+
+
+def _class_set(class_ids: Sequence[int] | int | None, name: str, required: bool) -> frozenset[int] | None:
     if class_ids is None:
         if required:
             raise ValueError(f"{name} is required: name the label ids the transform may act on")
         return None
     if isinstance(class_ids, (int, float)):
-        class_ids = [class_ids]
-    chosen = frozenset(int(c) for c in class_ids)
+        chosen = frozenset((int(class_ids),))
+    else:
+        chosen = frozenset(int(c) for c in class_ids)
     if not chosen:
         raise ValueError(f"{name} must not be empty")
     return chosen
 
 
-def _short_sides(boxes_px: np.ndarray, scale: tuple[float, float]) -> np.ndarray:
+def _short_sides(boxes_px: NDArray[Any], scale: tuple[float, float]) -> NDArray[Any]:
     """Short side of each ``xyxy`` pixel box after scaling to model-input pixels."""
     if len(boxes_px) == 0:
         return np.zeros(0)
     widths = (boxes_px[:, 2] - boxes_px[:, 0]) * scale[0]
     heights = (boxes_px[:, 3] - boxes_px[:, 1]) * scale[1]
-    return np.minimum(widths, heights)
+    return cast(NDArray[Any], np.minimum(widths, heights))
 
 
-def _intersection(box: np.ndarray, others: np.ndarray) -> np.ndarray:
+def _intersection(box: NDArray[Any], others: NDArray[Any]) -> NDArray[Any]:
     """Intersection area of one ``xyxy`` box with each row of ``others``."""
     if len(others) == 0:
         return np.zeros(0)
     iw = np.minimum(box[2], others[:, 2]) - np.maximum(box[0], others[:, 0])
     ih = np.minimum(box[3], others[:, 3]) - np.maximum(box[1], others[:, 1])
-    return np.clip(iw, 0, None) * np.clip(ih, 0, None)
+    return cast(NDArray[Any], np.clip(iw, 0, None) * np.clip(ih, 0, None))
 
 
 def _make_classes() -> dict[str, type]:
@@ -133,7 +146,7 @@ def _make_classes() -> dict[str, type]:
             "Install with: pip install 'rfdetr[augment]'"
         )
 
-    class _ObjectAug(alb.DualTransform):
+    class _ObjectAug(alb.DualTransform):  # type: ignore[misc]
         """Shared plumbing: box decoding, detection-only guard and the box-only target mapping."""
 
         def __init__(self, p: float = 0.5) -> None:
@@ -304,7 +317,7 @@ def _make_classes() -> dict[str, type]:
             frame[off_y : off_y + new_h, off_x : off_x + new_w] = small.astype(np.float32)
             out = surround.astype(np.float32) * (1.0 - alpha[:, :, None]) + frame * alpha[:, :, None]
             out = np.clip(np.rint(out), 0, 255).astype(img.dtype)
-            return out if img.ndim == 3 else out[:, :, 0]
+            return cast(NDArray[Any], out if img.ndim == 3 else out[:, :, 0])
 
         def apply_to_bboxes(
             self, bboxes: np.ndarray, zoom: tuple[int, int, int, int] | None = None, **params: Any
@@ -402,7 +415,7 @@ def _make_classes() -> dict[str, type]:
                 current[i] = union
             return {"streaks": streaks, "new_boxes": current}
 
-        def apply(self, img: np.ndarray, streaks: list | None = None, **params: Any) -> np.ndarray:
+        def apply(self, img: np.ndarray, streaks: list[Any] | None = None, **params: Any) -> np.ndarray:
             if not streaks:
                 return img
             out = img.copy()
@@ -540,7 +553,7 @@ def _make_classes() -> dict[str, type]:
                     break
             return {"pastes": pastes, "new_rows": np.array(new_rows, dtype=np.float32).reshape(-1, 2)}
 
-        def apply(self, img: np.ndarray, pastes: list | None = None, **params: Any) -> np.ndarray:
+        def apply(self, img: np.ndarray, pastes: list[Any] | None = None, **params: Any) -> np.ndarray:
             if not pastes:
                 return img
             out = img.copy()
@@ -570,9 +583,13 @@ def _make_classes() -> dict[str, type]:
             return out
 
         def apply_to_bboxes(
-            self, bboxes: np.ndarray, pastes: list | None = None, new_rows: np.ndarray | None = None, **params: Any
+            self,
+            bboxes: np.ndarray,
+            pastes: list[Any] | None = None,
+            new_rows: np.ndarray | None = None,
+            **params: Any,
         ) -> np.ndarray:
-            if not pastes:
+            if not pastes or new_rows is None:
                 return bboxes
             height, width = params["shape"][:2]
             added = np.zeros((len(pastes), bboxes.shape[1]), dtype=np.float32)
@@ -622,7 +639,7 @@ def _smear(image: np.ndarray, box: np.ndarray, vec: tuple[float, float]) -> None
     acc_obj = np.zeros_like(obj)
     acc_alpha = np.zeros_like(alpha0)
     for t in np.linspace(0.0, 1.0, steps):
-        shift = np.float32([[1, 0, vec[0] * t], [0, 1, vec[1] * t]])
+        shift = np.array([[1.0, 0.0, vec[0] * t], [0.0, 1.0, vec[1] * t]], dtype=np.float32)
         acc_obj += cv2.warpAffine(
             obj, shift, (roi_w, roi_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT
         ).reshape(obj.shape)

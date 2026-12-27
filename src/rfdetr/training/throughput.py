@@ -29,10 +29,11 @@ from typing import Any, Protocol
 
 import torch
 
-from rfdetr.config import ModelConfig, TrainConfig
+from rfdetr.config import ModelConfig, MultiScale, TrainConfig
 from rfdetr.datasets.canvas import compute_multi_scale_shapes
 from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.utilities.logger import get_logger
+from rfdetr.utilities.shapes import as_pair
 
 logger = get_logger()
 
@@ -508,25 +509,26 @@ def training_shapes(model_config: ModelConfig, train_config: TrainConfig) -> lis
     """
     patch_size = model_config.patch_size
     num_windows = model_config.num_windows
-    multi_scale = train_config.multi_scale and not train_config.do_random_resize_via_padding
+    multi_scale = MultiScale.from_value(train_config.multi_scale) is MultiScale.PER_BATCH
     shapes: set[tuple[int, int]] = set()
     if train_config.canvas_shapes:
         for canvas in train_config.canvas_shapes:
-            shapes.add((int(canvas[0]), int(canvas[1])))
+            canvas_pair = (int(canvas[0]), int(canvas[1]))
+            shapes.add(canvas_pair)
             if multi_scale:
                 shapes.update(
                     (int(h), int(w))
                     for h, w in compute_multi_scale_shapes(
-                        tuple(canvas), train_config.expanded_scales, patch_size, num_windows
+                        canvas_pair, train_config.expanded_scales, patch_size, num_windows
                     )
                 )
     elif multi_scale:
         scales = compute_multi_scale_scales(
             model_config.resolution, train_config.expanded_scales, patch_size, num_windows
         )
-        shapes.update((int(scale), int(scale)) for scale in scales)
+        shapes.update(as_pair(scale) for scale in scales)
     else:
-        shapes.add((model_config.resolution, model_config.resolution))
+        shapes.add(as_pair(model_config.resolution))
     return sorted(shapes, key=lambda shape: (shape[0] * shape[1], shape))
 
 

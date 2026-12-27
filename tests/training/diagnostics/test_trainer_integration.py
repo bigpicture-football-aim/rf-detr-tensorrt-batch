@@ -34,7 +34,7 @@ def _fit(mc, tc, epochs: int = 2) -> tuple[RFDETRModelModule, Path]:
             return_value=(_FakeCriterion(), MagicMock(side_effect=_fake_postprocess)),
         ),
         patch("rfdetr.training.module_data.build_dataset", return_value=_FakeDataset(length=20)),
-        patch("rfdetr.training.module_model.get_param_dict", side_effect=lambda args, m: _make_param_dicts(m)),
+        patch("rfdetr.training._module_optim.get_param_dict", side_effect=lambda args, m: _make_param_dicts(m)),
     ):
         module = RFDETRModelModule(mc, tc)
         datamodule = RFDETRDataModule(mc, tc)
@@ -65,9 +65,20 @@ def test_fit_with_diagnostics_writes_columns_files_and_leaves_weights_unchanged(
         ),
     )
 
-    # numerics: identical weights after identical seeds, diagnostics on or off
-    for key, value in on_module.model.state_dict().items():
-        assert torch.equal(value, off_module.model.state_dict()[key]), key
+    # numerics: identical trained live and EMA weights after identical seeds, diagnostics on or off
+    # (BestModelCallback reloads checkpoint_best_total.pth into pl_module.model at fit end, which breaks
+    # equal-score ties differently between raw+EMA vs EMA-only selection; compare the final trained checkpoints.)
+    on_live = torch.load(on_dir / "last.ckpt", map_location="cpu", weights_only=False)["state_dict"]
+    off_live = torch.load(off_dir / "last.ckpt", map_location="cpu", weights_only=False)["state_dict"]
+    assert on_live.keys() == off_live.keys()
+    for key, value in on_live.items():
+        assert torch.equal(value, off_live[key]), ("last.ckpt", key)
+
+    on_ema = torch.load(on_dir / "last_ema.pth", map_location="cpu", weights_only=False)["model"]
+    off_ema = torch.load(off_dir / "last_ema.pth", map_location="cpu", weights_only=False)["model"]
+    assert on_ema.keys() == off_ema.keys()
+    for key, value in on_ema.items():
+        assert torch.equal(value, off_ema[key]), ("last_ema.pth", key)
 
     df = pd.read_csv(on_dir / "metrics.csv")
     legacy_columns = set(pd.read_csv(off_dir / "metrics.csv").columns)

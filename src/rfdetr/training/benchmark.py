@@ -258,8 +258,16 @@ class _Trainer:
         self.model.train()
         if "channels_last" in self.switches:
             self.model.to(memory_format=torch.channels_last)
-        groups = get_param_dict(_namespace_from_configs(model_config, train_config), self.model)
-        groups = [group for group in groups if group["params"].requires_grad]
+        raw_groups = get_param_dict(_namespace_from_configs(model_config, train_config), self.model)
+        groups = []
+        for group in raw_groups:
+            group_params = group["params"]
+            if isinstance(group_params, list):
+                trainable = [p for p in group_params if p.requires_grad]
+                if trainable:
+                    groups.append({**group, "params": trainable})
+            elif group_params.requires_grad:
+                groups.append(group)
         self.params = [p for p in self.model.parameters() if p.requires_grad]
         self.optimizer = torch.optim.AdamW(
             groups, lr=train_config.lr, weight_decay=train_config.weight_decay, fused=self.use_cuda
@@ -270,7 +278,7 @@ class _Trainer:
         self.ema_params = [p for p in self.ema.state_dict().values() if p.is_floating_point()]
         self.live_params = [p for p in self.model.state_dict().values() if p.is_floating_point()]
         self.amp_dtype = torch.bfloat16
-        self.compiled = self.model
+        self.compiled: Any = self.model
         if self.switches & {"compile_dynamic", "compile_static"}:
             if not self.use_cuda:
                 raise RuntimeError("skipped: torch.compile is only benchmarked on CUDA")
@@ -301,7 +309,7 @@ class _Trainer:
                 loss_dict = self.criterion(outputs, targets)
             weights = self.criterion.weight_dict
             loss = torch.stack([loss_dict[k] * weights[k] for k in loss_dict if k in weights]).sum()
-        loss.backward()
+        loss.backward()  # type: ignore[no-untyped-call]
         torch.nn.utils.clip_grad_norm_(self.params, 0.1)
         self.optimizer.step()
         with torch.no_grad():

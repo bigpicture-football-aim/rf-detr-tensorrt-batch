@@ -1101,7 +1101,7 @@ class RFDETRModelModule(_OptimStateMixin):
                     if k in ("pred_logits", "pred_boxes", "pred_masks", "pred_keypoints", "pred_depth")
                     and isinstance(v, Tensor)
                 }
-                results = self._postprocess_targets(inference_outputs, targets)
+                results, _ = self._postprocess_targets(inference_outputs, targets)
             return {
                 "loss": loss.detach() if self._use_manual_optimization else loss,
                 "results": self._detach_results(results),
@@ -1413,7 +1413,8 @@ class RFDETRModelModule(_OptimStateMixin):
             Dict with postprocessed ``results``, ``targets`` and optional segmentation ``mask_geometry``.
         """
         samples, targets = batch
-        self._apply_input_memory_format(samples)
+        if hasattr(self, "_apply_input_memory_format"):
+            self._apply_input_memory_format(samples)
         if self._inductor_cudagraphs:
             # Same reason as in training_step: with eval_base_model=True or use_ema=False the
             # compiled model runs here and records its own eval-mode graph.
@@ -1432,7 +1433,11 @@ class RFDETRModelModule(_OptimStateMixin):
                     "raw" if eval_model is self.model else "ema", loss, loss_dict, weight_dict
                 )
 
-        results, mask_geometry = self._postprocess_targets(outputs, targets, samples)
+        results, mask_geometry = (
+            self._postprocess_targets(outputs, targets, samples)
+            if hasattr(self, "_postprocess_targets")
+            else RFDETRModelModule._postprocess_targets(self, outputs, targets, samples)
+        )
         batch_result = {"results": results, "targets": targets}
         if mask_geometry is not None:
             batch_result["mask_geometry"] = mask_geometry
@@ -1516,7 +1521,11 @@ class RFDETRModelModule(_OptimStateMixin):
             loss = sum(loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict)
             self.log("test/loss", loss, sync_dist=True, batch_size=len(targets))
 
-        results, mask_geometry = self._postprocess_targets(outputs, targets, samples)
+        results, mask_geometry = (
+            self._postprocess_targets(outputs, targets, samples)
+            if hasattr(self, "_postprocess_targets")
+            else RFDETRModelModule._postprocess_targets(self, outputs, targets, samples)
+        )
         batch_result = {"results": results, "targets": targets}
         if mask_geometry is not None:
             batch_result["mask_geometry"] = mask_geometry

@@ -677,16 +677,16 @@ class ModelConfig(BaseConfig):
 
     @model_validator(mode="after")
     def _validate_optional_heads(self) -> "ModelConfig":
-        enabled = [
-            name
-            for name, active in (
-                ("segmentation_head", self.segmentation_head),
-                ("use_grouppose_keypoints", self.use_grouppose_keypoints),
-                ("depth_head", self.depth_head),
-            )
-            if active
-        ]
-        if len(enabled) > 1:
+        if self.depth_head and (self.segmentation_head or self.use_grouppose_keypoints):
+            enabled = [
+                name
+                for name, active in (
+                    ("segmentation_head", self.segmentation_head),
+                    ("use_grouppose_keypoints", self.use_grouppose_keypoints),
+                    ("depth_head", self.depth_head),
+                )
+                if active
+            ]
             raise ValueError(f"Optional output heads are mutually exclusive; enabled: {', '.join(enabled)}")
         return self
 
@@ -822,7 +822,6 @@ class ModelConfig(BaseConfig):
             "patch_size",
             "segmentation_head",
             "depth_head",
-            "num_channels",
         )
         # Fields where only an *increase* above the variant default is load-breaking:
         # group_detr adds groups whose shape differs — decrease is fine. num_queries is not listed: the loader pads
@@ -1577,8 +1576,8 @@ class TrainConfig(BaseConfig):
     compile_with_multi_scale: bool = False
     # torch.compile ``dynamic`` argument used by the model compile: True builds shape-generic kernels (one graph for
     # all shapes); False specialises per shape (faster kernels, one compile per shape, the recompile limit is raised
-    # to fit); None lets torch decide after the first recompile.
-    compile_dynamic: bool | None = True
+    # to fit); None uses the default policy (static for fixed-shape detection, dynamic when batch shape can vary).
+    compile_dynamic: bool | None = None
     # torch.compile ``mode`` (None, "default", "max-autotune-no-cudagraphs"); "reduce-overhead" and "max-autotune"
     # use CUDA graphs, which are unsuitable for variable shapes and are rejected.
     compile_mode: Literal["default", "max-autotune-no-cudagraphs"] | None = None
@@ -1726,8 +1725,8 @@ class TrainConfig(BaseConfig):
         for pair in self.canvas_shapes:
             if min(pair) <= 0:
                 raise ValueError(f"canvas_shapes sides must be positive, got {pair!r}.")
-        if self.do_random_resize_via_padding:
-            raise ValueError("canvas_shapes does not support do_random_resize_via_padding=True.")
+        if self.multi_scale is MultiScale.PER_SAMPLE:
+            raise ValueError("canvas_shapes does not support multi_scale='per-sample'.")
         backend = self.augmentation_backend
         if backend in (AugmentationBackend.KORNIA, AugmentationBackend.TV, "kornia", "torchvision"):
             raise ValueError(
@@ -2020,8 +2019,9 @@ def _resolve_amp_dtype(model_config: ModelConfig, train_config: TrainConfig, *, 
         ...     _resolve_amp_dtype(RFDETRNanoConfig(amp=False), TrainConfig(dataset_dir="data")) is None
         True
     """
-    if train_config.amp_dtype != _AMP_DTYPE_DEFAULT:
-        return train_config.amp_dtype
+    amp_dtype: Literal["auto", "bf16", "fp16", "fp8"] | None = getattr(train_config, "amp_dtype", _AMP_DTYPE_DEFAULT)
+    if amp_dtype != _AMP_DTYPE_DEFAULT:
+        return amp_dtype
     if not model_config.amp:
         if warn_legacy:
             warnings.warn(
@@ -2030,4 +2030,4 @@ def _resolve_amp_dtype(model_config: ModelConfig, train_config: TrainConfig, *, 
                 stacklevel=2,
             )
         return None
-    return train_config.amp_dtype
+    return amp_dtype

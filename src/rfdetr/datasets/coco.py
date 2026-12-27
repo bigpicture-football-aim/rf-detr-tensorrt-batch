@@ -56,6 +56,9 @@ from rfdetr.datasets.canvas import (
     CanvasRandomCrop,
     FitToCanvas,
 )
+from rfdetr.datasets.canvas import (
+    compute_multi_scale_shapes as compute_multi_scale_shapes,
+)
 from rfdetr.datasets.io_utils import (
     _warn_if_labels_follow_stored_pixels,
     decode_pil_image,

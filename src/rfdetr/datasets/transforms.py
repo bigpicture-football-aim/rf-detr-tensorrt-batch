@@ -490,6 +490,7 @@ def _build_albu_transform(name: str, params: dict[str, Any]) -> alb.BasicTransfo
             raise ValueError(f"Unknown Albumentations container: {name!r}")
         return container_cls(transforms=nested_transforms, **other_params)
 
+    aug_cls: Any
     if name in OBJECT_AUG_NAMES:
         aug_cls = object_aug_classes()[name]
     else:
@@ -617,7 +618,7 @@ def _shared_zeros(shape: tuple[int, ...], dtype: torch.dtype) -> Tensor:
         True
     """
     tensor = torch.zeros(shape, dtype=dtype)
-    tensor.share_memory_()
+    tensor.share_memory_()  # type: ignore[no-untyped-call]
     return tensor
 
 

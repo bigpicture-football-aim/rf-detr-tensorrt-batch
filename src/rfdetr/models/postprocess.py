@@ -180,11 +180,14 @@ class PostProcess(nn.Module):
                 exclusive at inference.
             AssertionError: If batch dimensions do not match ``target_sizes``.
         """
+        if out_masks is not None and out_keypoints is not None and out_depth is None:
+            raise ValueError(
+                "masks and keypoints cannot be used together; they are mutually exclusive in postprocessing."
+            )
         optional_heads = [head for head in (out_masks, out_keypoints, out_depth) if head is not None]
         if len(optional_heads) > 1:
             raise ValueError(
-                "masks, keypoints, and depth cannot be used together; "
-                "they are mutually exclusive in postprocessing."
+                "masks, keypoints, and depth cannot be used together; they are mutually exclusive in postprocessing."
             )
         assert len(out_logits) == len(target_sizes)
         if out_depth is not None:

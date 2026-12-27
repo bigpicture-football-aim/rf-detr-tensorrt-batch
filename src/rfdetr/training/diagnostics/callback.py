@@ -189,8 +189,8 @@ class DiagnosticsCallback(Callback):
             "resumed": self.resumed,
         }
         data = metadata.build_run_metadata(
-            train_config=tc.model_dump(mode="json"),
-            model_config=mc.model_dump(mode="json"),
+            train_config=tc.model_dump(mode="json", fallback=str),
+            model_config=mc.model_dump(mode="json", fallback=str),
             group_rows=self._table.rows,
             runtime=runtime,
             package_dir=Path(__file__).resolve().parent,

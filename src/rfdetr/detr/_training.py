@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
 
-from rfdetr.config import ModelConfig, TrainConfig
+from rfdetr.config import ModelConfig, MultiScale, TrainConfig
 from rfdetr.utilities.distributed import is_main_process
 from rfdetr.utilities.files import _mkstemp_default_mode, _replace_keeping_mode
 from rfdetr.utilities.logger import get_logger
@@ -300,10 +300,9 @@ def _prepare_run_config(
         from rfdetr.training.throughput import allocator_advice
 
         _allocator_note = allocator_advice()
-        if _allocator_note is not None and (
-            getattr(config, "multi_scale", False) or getattr(config, "canvas_shapes", None)
-        ):
-            logger.warning(_allocator_note)
+        _has_multi_scale = MultiScale.from_value(getattr(config, "multi_scale", False)) is not MultiScale.OFF
+        if _allocator_note is not None and (_has_multi_scale or getattr(config, "canvas_shapes", None)):
+            logger.info(_allocator_note)
         logger.info(
             "[auto-batch] resolved train config: batch_size=%s grad_accum_steps=%s effective_batch_size=%s",
             config.batch_size,

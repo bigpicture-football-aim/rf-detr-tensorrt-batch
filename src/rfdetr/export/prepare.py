@@ -315,7 +315,7 @@ def resolve_output_names(
         return ["dets", "labels", "masks"]
     if model_config.use_grouppose_keypoints:
         return ["dets", "labels", "keypoints"]
-    if getattr(model_config, "depth_head", False):
+    if getattr(model_config, "depth_head", False) is True:
         return ["dets", "labels", "depth"]
     return ["dets", "labels"]
 

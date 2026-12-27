@@ -345,8 +345,8 @@ def confusion_matrix(
                 cm[index[int(g_labels[g])], index[int(d_labels[d])]] += 1
             else:
                 cm[k, index[int(d_labels[d])]] += 1
-        for g in np.nonzero(~taken)[0]:
-            cm[index[int(g_labels[g])], k] += 1
+        for missed_g in np.nonzero(~taken)[0]:
+            cm[index[int(g_labels[missed_g])], k] += 1
     return cm
 
 

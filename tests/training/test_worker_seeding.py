@@ -8,19 +8,21 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
 import torch
 from torch.utils.data import DataLoader, Dataset
 
 from rfdetr.training.module_data import GradAccumAlignedDataset, _reseed_albumentations, _worker_init_fn
+from tests._markers import _requires_albumentations
 
-alb = pytest.importorskip("albumentations")
+pytestmark = _requires_albumentations
 
 
 class _AugmentedDataset(Dataset):
     """Returns the mean of a constant image after a random brightness shift, so the value exposes the RNG stream."""
 
     def __init__(self) -> None:
+        import albumentations as alb
+
         self._transforms = alb.Compose([alb.RandomBrightnessContrast(brightness_limit=0.5, contrast_limit=0.0, p=1.0)])
 
     def __len__(self) -> int:

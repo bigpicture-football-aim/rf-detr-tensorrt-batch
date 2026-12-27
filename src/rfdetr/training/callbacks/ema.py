@@ -97,7 +97,7 @@ class RFDETREMACallback(Callback):
     ) -> None:
         super().__init__()
         self._decay = decay
-        self._tau = tau
+        self._tau: float = tau
         self._horizon_epochs = horizon_epochs
         self._tau_epochs = tau_epochs
         # Filled in on_train_start when the epoch-based settings are used; None means the step-based values apply.
@@ -358,7 +358,7 @@ class RFDETREMACallback(Callback):
             self._latest_update_step = trainer.global_step
         self._restore_pending_average_state(pl_module)
         self._attach_fused_optimizer(trainer)
-        if pl_module.device.type == "xla":
+        if pl_module is not None and pl_module.device.type == "xla":
             self._register_xla_optimizer_hook(trainer, pl_module)
 
     def _resolve_epoch_settings(self, trainer: Trainer) -> None:
@@ -393,7 +393,8 @@ class RFDETREMACallback(Callback):
 
     def _attach_fused_optimizer(self, trainer: Trainer) -> None:
         """Give the combined optimizer the callback-owned EMA model, including after resume restoration."""
-        optimizer: Any = trainer.optimizers[0] if trainer.optimizers else None
+        optimizers = getattr(trainer, "optimizers", None)
+        optimizer: Any = optimizers[0] if optimizers else None
         if getattr(optimizer, "_fuses_ema", False) is True and self._average_model is not None:
             optimizer.attach_ema_model(self._average_model)
             self._fused_optimizer = optimizer

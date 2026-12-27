@@ -176,8 +176,14 @@ class _OptimStateMixin(LightningModule):
             self._configured_param_group_settings,
             optimizer,
             _namespace_from_configs(self.model_config, self.train_config),
-            lambda namespace: get_param_dict(
-                namespace, getattr(self.model, "_orig_mod", self.model), exclude_norm_bias_from_weight_decay=exclude_wd
+            lambda namespace: (
+                get_param_dict(
+                    namespace,
+                    getattr(self.model, "_orig_mod", self.model),
+                    exclude_norm_bias_from_weight_decay=True,
+                )
+                if exclude_wd
+                else get_param_dict(namespace, getattr(self.model, "_orig_mod", self.model))
             ),
         )
         if not any(setting is not None for pair in configured for setting in pair):
@@ -558,10 +564,11 @@ class _OptimStateMixin(LightningModule):
         # original module's named_parameters() — compiled wrapper can cause
         # name-prefix mismatches that put the same tensor in multiple groups.
         model_for_params = getattr(self.model, "_orig_mod", self.model)
-        param_dicts = get_param_dict(
-            ns,
-            model_for_params,
-            exclude_norm_bias_from_weight_decay=bool(getattr(tc, "exclude_norm_bias_from_weight_decay", False)),
+        exclude_norm_bias = bool(getattr(tc, "exclude_norm_bias_from_weight_decay", False))
+        param_dicts = (
+            get_param_dict(ns, model_for_params, exclude_norm_bias_from_weight_decay=True)
+            if exclude_norm_bias
+            else get_param_dict(ns, model_for_params)
         )
 
         optimizer_cfg = tc.optimizer

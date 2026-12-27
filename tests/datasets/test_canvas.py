@@ -35,6 +35,7 @@ from rfdetr.datasets.coco import (
     make_canvas_transforms,
 )
 from rfdetr.models.postprocess import PostProcess
+from tests._markers import _requires_albumentations
 
 LANDSCAPE = (736, 1280)
 PORTRAIT = (1280, 736)
@@ -421,8 +422,8 @@ class TestMakeCanvasTransforms:
         b, _ = transforms(_noise_image(720, 1280), _target([], 720, 1280))
         torch.testing.assert_close(a, b)
 
+    @_requires_albumentations
     def test_train_pipeline_output_is_the_canvas(self):
-        pytest.importorskip("albumentations")
         transforms = make_canvas_transforms(
             "train",
             CANVASES,
@@ -433,6 +434,7 @@ class TestMakeCanvasTransforms:
         assert out.shape == (3, 736, 1280)
         assert target["canvas_index"].tolist() == [0]
 
+    @_requires_albumentations
     @pytest.mark.parametrize(
         "height,width,canvas_hw",
         [
@@ -442,7 +444,6 @@ class TestMakeCanvasTransforms:
     )
     def test_train_pipeline_keeps_the_pixels_of_a_frame_that_fits(self, height, width, canvas_hw):
         """The dataset never resamples a frame at fit scale 1.0; multi-scale resizes the batch, not the sample."""
-        pytest.importorskip("albumentations")
         transforms = make_canvas_transforms("train", CANVASES, aug_config={}, scale_jitter=False)
         image = _noise_image(height, width)
         out, target = transforms(image, _target([], height, width))
@@ -453,8 +454,8 @@ class TestMakeCanvasTransforms:
         source = torch.from_numpy(np.asarray(image)).permute(2, 0, 1).float() / 255.0
         torch.testing.assert_close(out[:, :height, :width], (source - mean) / std)
 
+    @_requires_albumentations
     def test_train_fit_is_the_last_geometric_step(self):
-        pytest.importorskip("albumentations")
         # a flip is geometric; boxes must still end up inside the fitted image after it
         transforms = make_canvas_transforms(
             "train",
@@ -468,8 +469,8 @@ class TestMakeCanvasTransforms:
         assert target["boxes"][0, 0].item() == pytest.approx(expected_cx, abs=1e-4)
         assert out.shape == (3, 736, 1280)
 
+    @_requires_albumentations
     def test_train_jitter_branch_still_outputs_the_canvas(self):
-        pytest.importorskip("albumentations")
         transforms = make_canvas_transforms(
             "train",
             CANVASES,

@@ -18,16 +18,17 @@ from PIL import Image
 from pytorch_lightning import Callback, Trainer
 from pytorch_lightning.callbacks import ModelCheckpoint
 
-pytest.importorskip("albumentations")
-
 from rfdetr.config import TrainConfig
 from rfdetr.datasets._torchvision import Compose
 from rfdetr.datasets.transforms import AlbumentationsWrapper
 from rfdetr.training.callbacks.aug_schedule import AugOffLastEpochsCallback
 from rfdetr.training.module_data import RFDETRDataModule
 from rfdetr.training.module_model import RFDETRModelModule
+from tests._markers import _requires_albumentations
 
 from ..helpers import _fake_postprocess, _FakeCriterion, _make_param_dicts, _TinyModel
+
+pytestmark = _requires_albumentations
 
 
 def make_trainer(wrappers: list[AlbumentationsWrapper], max_epochs: int) -> SimpleNamespace:
@@ -178,7 +179,7 @@ def fit_recording(
         ),
         patch("rfdetr.training.module_data.build_dataset", return_value=ZoomWidth(build_wrappers(), length=20)),
         patch(
-            "rfdetr.training.module_model.get_param_dict",
+            "rfdetr.training._module_optim.get_param_dict",
             side_effect=lambda args, model: _make_param_dicts(model),
         ),
     ):

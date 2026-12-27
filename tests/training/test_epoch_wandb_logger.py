@@ -5,7 +5,7 @@
 # ------------------------------------------------------------------------
 """Tests for W&B history consolidation at completed epoch boundaries."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 from pytorch_lightning.loggers import WandbLogger
 
@@ -106,6 +106,7 @@ class TestEpochWandbLogger:
         logger._experiment = experiment
 
         with (
+            patch.object(EpochWandbLogger, "experiment", new_callable=PropertyMock, return_value=experiment),
             patch.object(WandbLogger, "log_metrics") as base_log,
             patch.object(WandbLogger, "finalize") as base_finalize,
         ):

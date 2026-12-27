@@ -17,8 +17,9 @@ from pytorch_lightning import Trainer
 from rfdetr.config import RFDETRNanoConfig, TrainConfig
 from rfdetr.training.module_data import RFDETRDataModule
 from rfdetr.training.module_model import RFDETRModelModule
+from tests._markers import _requires_albumentations
 
-pytest.importorskip("albumentations")
+pytestmark = _requires_albumentations
 
 CANVASES = [(128, 192), (192, 128)]
 # (height, width) of the images; landscape ones route to the first canvas, portrait ones to the second.

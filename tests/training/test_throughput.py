@@ -224,29 +224,42 @@ class TestWeightDecayGroups:
             _namespace_from_configs(model_config, train_config), model, exclude_norm_bias_from_weight_decay=exclude
         ), model
 
+    @staticmethod
+    def _param_entries(groups):
+        """Flatten merged optimizer groups into ``(param, group)`` pairs."""
+        entries = []
+        for group in groups:
+            params = group["params"]
+            if isinstance(params, list):
+                entries.extend((param, group) for param in params)
+            else:
+                entries.append((params, group))
+        return entries
+
     def test_default_adds_no_weight_decay_key_outside_the_backbone(self, tiny_model) -> None:
         groups, model = self._groups(tiny_model, False)
-        non_backbone = [g for g in groups if not any(g["params"] is p for p in model.backbone.parameters())]
+        backbone_ids = {id(p) for p in model.backbone.parameters()}
+        non_backbone = [g for p, g in self._param_entries(groups) if id(p) not in backbone_ids]
         assert non_backbone and all("weight_decay" not in g for g in non_backbone)
 
     def test_option_zeroes_decay_for_biases_and_norms_only(self, tiny_model) -> None:
         groups, model = self._groups(tiny_model, True)
+        backbone_ids = {id(p) for p in model.backbone.parameters()}
         names = {id(p): n for n, p in model.named_parameters()}
         decayed = [
-            g
-            for g in groups
-            if g.get("weight_decay") == 0.0 and not any(g["params"] is p for p in model.backbone.parameters())
+            p for p, g in self._param_entries(groups) if g.get("weight_decay") == 0.0 and id(p) not in backbone_ids
         ]
         assert decayed
-        for group in decayed:
-            name = names[id(group["params"])]
+        for param in decayed:
+            name = names[id(param)]
             assert "bias" in name or "norm" in name or "pos_embed" in name or "gamma" in name or "rel_pos" in name
 
     def test_option_keeps_group_count_and_learning_rates(self, tiny_model) -> None:
         plain, _ = self._groups(tiny_model, False)
         excluded, _ = self._groups(tiny_model, True)
-        assert [g["lr"] for g in plain] == [g["lr"] for g in excluded]
-        assert [id(g["params"]) for g in plain] == [id(g["params"]) for g in excluded]
+        plain_lrs = {id(p): g["lr"] for p, g in self._param_entries(plain)}
+        excluded_lrs = {id(p): g["lr"] for p, g in self._param_entries(excluded)}
+        assert plain_lrs == excluded_lrs
 
 
 class TestAutoWorkers:

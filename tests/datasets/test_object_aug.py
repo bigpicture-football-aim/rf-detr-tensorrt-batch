@@ -14,9 +14,10 @@ import pytest
 import torch
 from PIL import Image
 
-pytest.importorskip("albumentations")
-
 from rfdetr.datasets.transforms import AlbumentationsWrapper
+from tests._markers import _requires_albumentations
+
+pytestmark = _requires_albumentations
 
 W, H = 320, 180
 CONE, BALL, OTHER = 0, 1, 2

@@ -442,6 +442,7 @@ def metadata_from_model(
             "labels": "pred_logits",
             "masks": "pred_masks",
             "keypoints": "pred_keypoints",
+            "depth": "pred_depth",
         }
         outputs = {
             semantic_names[name]: name for name in resolve_output_names(config, backbone_only=False, backbone=None)

@@ -36,7 +36,6 @@ def _train_config(tmp_path, **overrides) -> TrainConfig:
         batch_size=2,
         multi_scale=False,
         expanded_scales=False,
-        do_random_resize_via_padding=False,
         grad_accum_steps=1,
         num_workers=0,
         tensorboard=False,
@@ -80,7 +79,7 @@ class TestTrainConfigCanvasShapes:
     @pytest.mark.parametrize(
         "overrides,message",
         [
-            pytest.param({"do_random_resize_via_padding": True}, "do_random_resize_via_padding", id="padding-resize"),
+            pytest.param({"multi_scale": "per-sample"}, "per-sample", id="padding-resize"),
             pytest.param({"augmentation_backend": "torchvision"}, "Albumentations", id="torchvision"),
             pytest.param({"augmentation_backend": "kornia"}, "Albumentations", id="kornia"),
             pytest.param({"devices": 2}, "single device", id="two-devices"),
@@ -96,7 +95,7 @@ class TestTrainConfigCanvasShapes:
     @pytest.mark.parametrize(
         "overrides",
         [
-            pytest.param({"do_random_resize_via_padding": True}, id="padding-resize"),
+            pytest.param({"multi_scale": "per-sample"}, id="padding-resize"),
             pytest.param({"augmentation_backend": "torchvision"}, id="torchvision"),
             pytest.param({"devices": 2}, id="two-devices"),
         ],
