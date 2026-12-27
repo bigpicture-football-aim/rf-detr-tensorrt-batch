@@ -1529,6 +1529,7 @@ class AlbumentationsWrapper:
         config_dict: dict[str, Any] | list[dict[str, Any]],
         keypoint_flip_pairs: list[int] | None = None,
         strict: bool = False,
+        min_visibility: float = 0.0,
     ) -> list[AlbumentationsWrapper]:
         """Build a list of :class:`AlbumentationsWrapper` instances from a config.
 
@@ -1615,8 +1616,10 @@ class AlbumentationsWrapper:
             raise TypeError(f"config_dict must be a dictionary or list, got {type(config_dict)}")
 
         # ``{"BboxParams": {"min_visibility": 0.3}}`` sets the box filter of every wrapper built below; it is not a
-        # transform. Absent, the filter is unchanged (``min_visibility=0.0``).
-        min_visibility = 0.0
+        # transform. Absent, the caller's ``min_visibility`` default (``0.0``) is used.
+        min_visibility = float(min_visibility)
+        if not 0.0 <= min_visibility <= 1.0:
+            raise ValueError(f"min_visibility must be in [0, 1], got {min_visibility}")
         remaining = []
         for entry in entries:
             if isinstance(entry, dict) and len(entry) == 1 and BBOX_PARAMS_ENTRY in entry:

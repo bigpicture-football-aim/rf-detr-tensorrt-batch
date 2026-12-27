@@ -205,7 +205,12 @@ def _random_sized_crop_config(height: int, width: int) -> dict[str, Any]:
 
 
 def _build_train_resize_config(
-    scales: Sequence[_Resolution], *, square: bool, max_size: int | None = None, scale_jitter: bool = True
+    scales: Sequence[_Resolution],
+    *,
+    square: bool,
+    max_size: int | None = None,
+    scale_jitter: bool = True,
+    scale_jitter_aspect_preserve: bool = False,
 ) -> list[dict[str, Any]]:
     """Build the training resize pipeline as an Albumentations config list.
 
@@ -243,18 +248,28 @@ def _build_train_resize_config(
                 "transforms": [{"Resize": {"height": h, "width": w}} for h, w in pairs],
             }
         }
-        option_b: dict[str, Any] = {
-            "Sequential": {
-                "transforms": [
-                    {"SmallestMaxSize": {"max_size": [400, 500, 600]}},
-                    {
-                        "OneOf": {
-                            "transforms": [_random_sized_crop_config(h, w) for h, w in pairs],
-                        }
-                    },
-                ]
+        if scale_jitter_aspect_preserve:
+            option_b: dict[str, Any] = {
+                "OneOf": {
+                    "transforms": [
+                        {"RandomResizedCrop": {"size": [h, w], "scale": [0.55, 1.0], "ratio": [1.55, 1.95]}}
+                        for h, w in pairs
+                    ],
+                }
             }
-        }
+        else:
+            option_b = {
+                "Sequential": {
+                    "transforms": [
+                        {"SmallestMaxSize": {"max_size": [400, 500, 600]}},
+                        {
+                            "OneOf": {
+                                "transforms": [_random_sized_crop_config(h, w) for h, w in pairs],
+                            }
+                        },
+                    ]
+                }
+            }
     else:
         cap = max_size or _COCO_MAX_SIZE
         # The aspect-preserving pipeline treats a (height, width) scale as its shorter side, in both branches.
@@ -462,6 +477,9 @@ def _build_albumentations_pipeline(
     square: bool,
     aug_config: Optional[Dict[str, Dict[str, Any]]],
     scale_jitter: bool = True,
+    scale_jitter_aspect_preserve: bool = False,
+    strict_aug_config: bool = False,
+    aug_min_visibility: float = 0.0,
     gpu_postprocess: bool,
     uint8_transfer: bool = False,
     keypoint_flip_pairs: Optional[List[int]],
@@ -497,13 +515,18 @@ def _build_albumentations_pipeline(
                 square=square,
                 max_size=None if square else _COCO_MAX_SIZE,
                 scale_jitter=scale_jitter,
-            )
+                scale_jitter_aspect_preserve=scale_jitter_aspect_preserve,
+            ),
+            min_visibility=aug_min_visibility,
+            strict=strict_aug_config,
         )
         pipeline: list[Any] = []
         if not gpu_postprocess:
             aug_wrappers = AlbumentationsWrapper.from_config(
                 aug_config if aug_config is not None else AUG_CONFIG,
                 keypoint_flip_pairs=keypoint_flip_pairs,
+                min_visibility=aug_min_visibility,
+                strict=strict_aug_config,
             )
             # Keep configured order through the final source-geometry transform; later transforms retain their
             # original post-resize pixel scale and crop dimensions.
@@ -661,6 +684,9 @@ def _route_transforms(
     square: bool,
     aug_config: Optional[Dict[str, Dict[str, Any]]],
     scale_jitter: bool = True,
+    scale_jitter_aspect_preserve: bool = False,
+    strict_aug_config: bool = False,
+    aug_min_visibility: float = 0.0,
     gpu_postprocess: bool,
     uint8_transfer: bool = False,
     keypoint_flip_pairs: Optional[List[int]],
@@ -697,6 +723,9 @@ def _route_transforms(
             square=square,
             aug_config=aug_config,
             scale_jitter=scale_jitter,
+            scale_jitter_aspect_preserve=scale_jitter_aspect_preserve,
+            strict_aug_config=strict_aug_config,
+            aug_min_visibility=aug_min_visibility,
             gpu_postprocess=gpu_postprocess,
             uint8_transfer=uint8_transfer,
             keypoint_flip_pairs=keypoint_flip_pairs,
@@ -741,6 +770,9 @@ def make_coco_transforms(
     gpu_postprocess: bool = False,
     keypoint_flip_pairs: list[int] | None = None,
     uint8_transfer: bool = False,
+    scale_jitter_aspect_preserve: bool = False,
+    strict_aug_config: bool = False,
+    aug_min_visibility: float = 0.0,
 ) -> Compose:
     """Build the standard COCO transform pipeline for a given dataset split.
 
@@ -850,6 +882,9 @@ def make_coco_transforms(
         square=False,
         aug_config=aug_config,
         scale_jitter=scale_jitter,
+        scale_jitter_aspect_preserve=scale_jitter_aspect_preserve,
+        strict_aug_config=strict_aug_config,
+        aug_min_visibility=aug_min_visibility,
         gpu_postprocess=gpu_postprocess,
         uint8_transfer=uint8_transfer,
         keypoint_flip_pairs=keypoint_flip_pairs,
@@ -869,6 +904,9 @@ def make_coco_transforms_square_div_64(
     gpu_postprocess: bool = False,
     keypoint_flip_pairs: list[int] | None = None,
     uint8_transfer: bool = False,
+    scale_jitter_aspect_preserve: bool = False,
+    strict_aug_config: bool = False,
+    aug_min_visibility: float = 0.0,
 ) -> Compose:
     """Create COCO transforms that resize images without preserving the aspect ratio.
 
@@ -951,6 +989,9 @@ def make_coco_transforms_square_div_64(
         square=True,
         aug_config=aug_config,
         scale_jitter=scale_jitter,
+        scale_jitter_aspect_preserve=scale_jitter_aspect_preserve,
+        strict_aug_config=strict_aug_config,
+        aug_min_visibility=aug_min_visibility,
         gpu_postprocess=gpu_postprocess,
         uint8_transfer=uint8_transfer,
         keypoint_flip_pairs=keypoint_flip_pairs,

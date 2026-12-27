@@ -1387,6 +1387,22 @@ class TrainConfig(BaseConfig):
     eval_masks_head_resolution: bool = False
     aug_config: Optional[Dict[str, Any]] = None
     scale_jitter: bool = True
+    # Opt-in: replace the 400-600 pre-shrink + square RandomSizedCrop branch with a direct aspect-preserving
+    # RandomResizedCrop on square pipelines so 16:9 inputs keep their deployment aspect ratio without tiny-object loss.
+    scale_jitter_aspect_preserve: bool = False
+    # Opt-in: raise RuntimeError if any entry in aug_config fails to build instead of warning and skipping.
+    strict_aug_config: bool = False
+    # Minimum fraction of a box's original area required to survive Albumentations geometric transforms.
+    aug_min_visibility: float = Field(default=0.0, ge=0.0, lt=1.0)
+    # Opt-in: pass antialias=True when per-batch multi-scale downscales batches on device.
+    multi_scale_antialias: bool = False
+    # Opt-in: lock per-batch multi-scale to the nominal deployment shape for the final N epochs.
+    multi_scale_off_last_epochs: int = Field(default=0, ge=0)
+    # Opt-in loss coefficient overrides (None keeps ModelDefaults: bbox=5.0, giou=2.0).
+    bbox_loss_coef: float | None = Field(default=None, gt=0.0)
+    giou_loss_coef: float | None = Field(default=None, gt=0.0)
+    # Opt-in per-class weights on matched box L1/GIoU regression loss (indexed by 0-based class id).
+    box_loss_class_weights: list[float] | None = None
     # Rectangular ("canvas") training: (height, width) pairs. ``None`` keeps square training. Every side must be
     # divisible by ``patch_size * num_windows`` (checked against the model config when the data module is built).
     canvas_shapes: list[tuple[int, int]] | None = None
@@ -1617,6 +1633,20 @@ class TrainConfig(BaseConfig):
         if v is not None and v < 1:
             raise ValueError("pad_targets_to must be a positive integer when provided.")
         return v
+
+    @field_validator("box_loss_class_weights", mode="after")
+    @classmethod
+    def validate_box_loss_class_weights(cls, v: list[float] | None) -> list[float] | None:
+        """Validate box_loss_class_weights is None or a non-empty list of finite non-negative weights."""
+        if v is None:
+            return None
+        if not v:
+            raise ValueError("box_loss_class_weights must be non-empty when provided.")
+        import math
+
+        if any(not math.isfinite(w) or w < 0.0 for w in v):
+            raise ValueError("box_loss_class_weights values must be finite and >= 0.0.")
+        return [float(w) for w in v]
 
     @field_validator(
         "grad_accum_steps", "auto_batch_target_effective", "auto_batch_max_targets_per_image", mode="after"

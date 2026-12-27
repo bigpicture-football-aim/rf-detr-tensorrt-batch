@@ -1141,6 +1141,8 @@ def make_canvas_transforms(
     aug_config: dict[str, dict[str, Any]] | None = None,
     scale_jitter: bool = True,
     keypoint_flip_pairs: list[int] | None = None,
+    strict_aug_config: bool = False,
+    aug_min_visibility: float = 0.0,
 ) -> Compose:
     """Build the rectangular ("canvas") transform pipeline for a dataset split.
 
@@ -1174,6 +1176,8 @@ def make_canvas_transforms(
     aug_wrappers = AlbumentationsWrapper.from_config(
         aug_config if aug_config is not None else AUG_CONFIG,
         keypoint_flip_pairs=keypoint_flip_pairs,
+        min_visibility=aug_min_visibility,
+        strict=strict_aug_config,
     )
     return Compose(
         [
@@ -1247,6 +1251,9 @@ def build_coco(image_set: str, args: Any, resolution: _Resolution) -> CocoDetect
     num_keypoints_per_class = getattr(args, "num_keypoints_per_class", [])
     aug_config = getattr(args, "aug_config", None)
     scale_jitter = getattr(args, "scale_jitter", True)
+    scale_jitter_aspect_preserve = bool(getattr(args, "scale_jitter_aspect_preserve", False))
+    strict_aug_config = bool(getattr(args, "strict_aug_config", False))
+    aug_min_visibility = float(getattr(args, "aug_min_visibility", 0.0))
     keypoint_flip_pairs = resolve_keypoint_flip_pairs(args, include_keypoints=include_keypoints)
     augmentation_backend = getattr(args, "augmentation_backend", "cpu")
     resolved_augmentation_backend = resolve_backend_for_build(augmentation_backend)
@@ -1288,6 +1295,8 @@ def build_coco(image_set: str, args: Any, resolution: _Resolution) -> CocoDetect
                 aug_config=aug_config,
                 scale_jitter=scale_jitter,
                 keypoint_flip_pairs=keypoint_flip_pairs,
+                strict_aug_config=strict_aug_config,
+                aug_min_visibility=aug_min_visibility,
             ),
             include_masks=include_masks,
             include_depth=include_depth,
@@ -1314,6 +1323,9 @@ def build_coco(image_set: str, args: Any, resolution: _Resolution) -> CocoDetect
                 gpu_postprocess=gpu_postprocess,
                 uint8_transfer=getattr(args, "uint8_transfer", False),
                 keypoint_flip_pairs=keypoint_flip_pairs,
+                scale_jitter_aspect_preserve=scale_jitter_aspect_preserve,
+                strict_aug_config=strict_aug_config,
+                aug_min_visibility=aug_min_visibility,
             ),
             include_masks=include_masks,
             include_depth=include_depth,
@@ -1345,6 +1357,9 @@ def build_coco(image_set: str, args: Any, resolution: _Resolution) -> CocoDetect
                 gpu_postprocess=gpu_postprocess,
                 uint8_transfer=getattr(args, "uint8_transfer", False),
                 keypoint_flip_pairs=keypoint_flip_pairs,
+                scale_jitter_aspect_preserve=scale_jitter_aspect_preserve,
+                strict_aug_config=strict_aug_config,
+                aug_min_visibility=aug_min_visibility,
             ),
             include_masks=include_masks,
             include_depth=include_depth,
@@ -1418,6 +1433,9 @@ def build_roboflow_from_coco(image_set: str, args: Any, resolution: _Resolution)
     keypoint_flip_pairs = resolve_keypoint_flip_pairs(args, include_keypoints=include_keypoints)
     aug_config = getattr(args, "aug_config", None)
     scale_jitter = getattr(args, "scale_jitter", True)
+    scale_jitter_aspect_preserve = bool(getattr(args, "scale_jitter_aspect_preserve", False))
+    strict_aug_config = bool(getattr(args, "strict_aug_config", False))
+    aug_min_visibility = float(getattr(args, "aug_min_visibility", 0.0))
     resolved_augmentation_backend = resolve_backend_for_build(getattr(args, "augmentation_backend", "cpu"))
     gpu_postprocess = is_gpu_postprocess(resolved_augmentation_backend)
     canvas_shapes = getattr(args, "canvas_shapes", None)
@@ -1453,6 +1471,8 @@ def build_roboflow_from_coco(image_set: str, args: Any, resolution: _Resolution)
                 aug_config=aug_config,
                 scale_jitter=scale_jitter,
                 keypoint_flip_pairs=keypoint_flip_pairs,
+                strict_aug_config=strict_aug_config,
+                aug_min_visibility=aug_min_visibility,
             ),
             include_masks=include_masks,
             include_depth=include_depth,
@@ -1480,6 +1500,9 @@ def build_roboflow_from_coco(image_set: str, args: Any, resolution: _Resolution)
                 gpu_postprocess=gpu_postprocess,
                 uint8_transfer=getattr(args, "uint8_transfer", False),
                 keypoint_flip_pairs=keypoint_flip_pairs,
+                scale_jitter_aspect_preserve=scale_jitter_aspect_preserve,
+                strict_aug_config=strict_aug_config,
+                aug_min_visibility=aug_min_visibility,
             ),
             include_masks=include_masks,
             include_depth=include_depth,
@@ -1509,6 +1532,9 @@ def build_roboflow_from_coco(image_set: str, args: Any, resolution: _Resolution)
                 gpu_postprocess=gpu_postprocess,
                 uint8_transfer=getattr(args, "uint8_transfer", False),
                 keypoint_flip_pairs=keypoint_flip_pairs,
+                scale_jitter_aspect_preserve=scale_jitter_aspect_preserve,
+                strict_aug_config=strict_aug_config,
+                aug_min_visibility=aug_min_visibility,
             ),
             include_masks=include_masks,
             include_depth=include_depth,

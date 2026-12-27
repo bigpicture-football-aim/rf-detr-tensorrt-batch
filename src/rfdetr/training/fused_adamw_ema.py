@@ -60,7 +60,7 @@ class FusedAdamWEMA(torch.optim.AdamW):
         model_buffers: Mapping[str, Tensor],
         max_grad_norm: float,
         ema_decay: float,
-        ema_tau: int,
+        ema_tau: int | float,
         lr: float = 1e-3,
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
@@ -83,7 +83,7 @@ class FusedAdamWEMA(torch.optim.AdamW):
         )
         self.max_grad_norm = float(max_grad_norm) if max_grad_norm > 0 else math.inf
         self._ema_decay = float(ema_decay)
-        self._ema_tau = int(ema_tau)
+        self._ema_tau = float(ema_tau)
         self._parameter_names: dict[Tensor, str] = {parameter: name for name, parameter in named_parameters.items()}
         self._model_buffers = dict(model_buffers)
         self._average_model: AveragedModel | None = None
@@ -114,6 +114,16 @@ class FusedAdamWEMA(torch.optim.AdamW):
             value: Clipping norm from the trainer; ``None`` or a non-positive value disables clipping.
         """
         self.max_grad_norm = float(value) if value is not None and value > 0 else math.inf
+
+    def set_ema_schedule(self, ema_decay: float, ema_tau: int | float) -> None:
+        """Refresh EMA decay and warm-up tau after epoch-based callback resolution.
+
+        Args:
+            ema_decay: Target EMA decay resolved by ``RFDETREMACallback``.
+            ema_tau: EMA warm-up time constant in optimizer updates.
+        """
+        self._ema_decay = float(ema_decay)
+        self._ema_tau = float(ema_tau)
 
     def state_dict(self) -> dict[str, Any]:
         """Return the optimizer state marked as fused AdamW's, as the standard route would write it.

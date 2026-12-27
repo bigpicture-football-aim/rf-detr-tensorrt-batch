@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple, Union
 
 import torch
@@ -534,6 +534,7 @@ class SetCriterion(nn.Module):
         ball_diameter_m: float = 0.22,
         ball_class_ids: list[int] | None = None,
         resolution: int = 640,
+        box_loss_class_weights: Sequence[float] | None = None,
     ) -> None:
         """Create the criterion.
 
@@ -562,6 +563,15 @@ class SetCriterion(nn.Module):
         self.ball_diameter_m = ball_diameter_m
         self.ball_class_ids = ball_class_ids or []
         self.resolution = resolution
+        self._box_loss_class_weights: Tensor | None
+        if box_loss_class_weights is not None:
+            self.register_buffer(
+                "_box_loss_class_weights",
+                torch.tensor(list(box_loss_class_weights), dtype=torch.float32),
+                persistent=False,
+            )
+        else:
+            self.register_buffer("_box_loss_class_weights", None, persistent=False)
         self._compile_batched_detection_losses = False
         self._compiled_batched_detection_losses: Callable[..., tuple[Tensor, Tensor, Tensor, Tensor]] | None = None
 
@@ -875,19 +885,38 @@ class SetCriterion(nn.Module):
 
         loss_bbox = F.l1_loss(src_boxes, target_boxes, reduction="none")
         valid_mask = self._matched_valid_mask(targets, indices)
-        if valid_mask is not None:
+        box_weights: Tensor | None = None
+        box_num_boxes = num_boxes
+        if self._box_loss_class_weights is not None:
+            target_labels = (
+                torch.cat([t["labels"][i] for t, (_, i) in zip(targets, indices)], dim=0)
+                if matched_targets is None
+                else matched_targets.labels
+            )
+            box_weights = self._box_loss_class_weights[target_labels.clamp(0, self._box_loss_class_weights.numel() - 1)]
+            box_weights = box_weights.to(dtype=loss_bbox.dtype, device=loss_bbox.device)
+            if valid_mask is not None:
+                box_weights = box_weights * valid_mask.to(dtype=loss_bbox.dtype)
+            weighted_boxes = box_weights.sum().to(dtype=torch.float)
+            if is_dist_avail_and_initialized():
+                torch.distributed.all_reduce(weighted_boxes)
+            box_num_boxes = torch.clamp(weighted_boxes / get_world_size(), min=1.0)
+            loss_bbox = loss_bbox * box_weights[:, None]
+        elif valid_mask is not None:
             loss_bbox = loss_bbox * valid_mask[:, None]
 
         losses = {}
-        losses["loss_bbox"] = loss_bbox.sum() / num_boxes
+        losses["loss_bbox"] = loss_bbox.sum() / box_num_boxes
 
         loss_giou = 1 - box_ops.elementwise_generalized_box_iou(
             box_ops.box_cxcywh_to_xyxy(src_boxes),
             box_ops.box_cxcywh_to_xyxy(target_boxes),
         )
-        if valid_mask is not None:
+        if box_weights is not None:
+            loss_giou = loss_giou * box_weights.to(dtype=loss_giou.dtype)
+        elif valid_mask is not None:
             loss_giou = loss_giou * valid_mask
-        losses["loss_giou"] = loss_giou.sum() / num_boxes
+        losses["loss_giou"] = loss_giou.sum() / box_num_boxes
         return losses
 
     def loss_depth_distill(
@@ -1164,6 +1193,7 @@ class SetCriterion(nn.Module):
         if (
             type(self) is not SetCriterion
             or not getattr(self, "_compile_batched_detection_losses", False)
+            or getattr(self, "_box_loss_class_weights", None) is not None
             or not getattr(self, "ia_bce_loss", False)
             or getattr(self, "losses", []) != ["labels", "boxes", "cardinality"]
             or len(matched_outputs) < 2

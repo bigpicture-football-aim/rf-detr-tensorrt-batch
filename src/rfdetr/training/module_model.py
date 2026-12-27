@@ -908,24 +908,46 @@ class RFDETRModelModule(_OptimStateMixin):
 
         if tc.multi_scale is MultiScale.PER_BATCH:
             samples, targets = batch
+            max_epochs = getattr(self.trainer, "max_epochs", None)
+            lock_last = int(getattr(tc, "multi_scale_off_last_epochs", 0) or 0)
+            locked_to_nominal = (
+                lock_last > 0
+                and max_epochs is not None
+                and max_epochs > 0
+                and self.trainer.current_epoch >= max_epochs - lock_last
+            )
+            step = self.trainer.global_step
             if tc.canvas_shapes is not None:
                 # One canvas per batch: pick a (height, width) from that canvas's multi-scale shapes.
                 canvas = tc.canvas_shapes[int(targets[0]["canvas_index"].item())]
-                sizes: list[Any] = list(
-                    compute_multi_scale_shapes(canvas, tc.expanded_scales, mc.patch_size, mc.num_windows)
-                )
+                if locked_to_nominal:
+                    scale: Any = canvas
+                else:
+                    sizes: list[Any] = list(
+                        compute_multi_scale_shapes(canvas, tc.expanded_scales, mc.patch_size, mc.num_windows)
+                    )
+                    scale = random.Random(step).choice(sizes)
             else:
-                sizes = compute_multi_scale_scales(mc.resolution, tc.expanded_scales, mc.patch_size, mc.num_windows)
-            step = self.trainer.global_step
-            # Use a step-local generator so the scale choice is deterministic and DDP-consistent
-            # without reseeding the process-global RNG on every batch.
-            scale = random.Random(step).choice(sizes)
-            if tc.canvas_shapes is not None and tuple(samples.tensors.shape[-2:]) == tuple(scale):
-                # The dataset fits every sample to its canvas, so a step that draws the canvas's own shape feeds
-                # the frames as they are: no resample at the shape the model is served at.
+                if locked_to_nominal:
+                    scale = mc.resolution
+                else:
+                    sizes = compute_multi_scale_scales(mc.resolution, tc.expanded_scales, mc.patch_size, mc.num_windows)
+                    # Use a step-local generator so the scale choice is deterministic and DDP-consistent
+                    # without reseeding the process-global RNG on every batch.
+                    scale = random.Random(step).choice(sizes)
+            target_hw = (scale, scale) if isinstance(scale, int) else tuple(scale)
+            if tuple(samples.tensors.shape[-2:]) == target_hw:
+                # Skip a no-op resample when the batch already matches the chosen shape (canvas native shape or
+                # top square multi-scale size).
                 return
             with torch.no_grad():
-                samples.tensors = F.interpolate(samples.tensors, size=scale, mode="bilinear", align_corners=False)
+                samples.tensors = F.interpolate(
+                    samples.tensors,
+                    size=scale,
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=bool(getattr(tc, "multi_scale_antialias", False)),
+                )
                 samples.mask = (
                     F.interpolate(samples.mask.unsqueeze(1).float(), size=scale, mode="nearest").squeeze(1).bool()
                 )

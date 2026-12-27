@@ -150,6 +150,9 @@ def _namespace_from_configs(
             "window_block_indexes": (
                 mc.window_block_indexes if mc.window_block_indexes is not None else d.window_block_indexes
             ),
+            # Preserve ModelDefaults box/GIoU loss coefficients when TrainConfig leaves them unset (None).
+            "bbox_loss_coef": tc.bbox_loss_coef if tc.bbox_loss_coef is not None else d.bbox_loss_coef,
+            "giou_loss_coef": tc.giou_loss_coef if tc.giou_loss_coef is not None else d.giou_loss_coef,
             # Segmentation extras (SegmentationTrainConfig only — absent from base TrainConfig).
             "mask_ce_loss_coef": getattr(tc, "mask_ce_loss_coef", 5.0),
             "mask_dice_loss_coef": getattr(tc, "mask_dice_loss_coef", 5.0),

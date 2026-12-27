@@ -1082,6 +1082,7 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
     ball_diameter_m: float = getattr(args, "ball_diameter_m", 0.22)
     ball_class_ids: list[int] = getattr(args, "ball_class_ids", [])
     resolution: int = getattr(args, "resolution", 640)
+    box_loss_class_weights: list[float] | None = getattr(args, "box_loss_class_weights", None)
     if args.segmentation_head:
         criterion = SetCriterion(
             args.num_classes + 1,
@@ -1100,6 +1101,7 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
             ball_diameter_m=ball_diameter_m,
             ball_class_ids=ball_class_ids,
             resolution=resolution,
+            box_loss_class_weights=box_loss_class_weights,
         )
     else:
         criterion = SetCriterion(
@@ -1118,6 +1120,7 @@ def build_criterion_and_postprocessors(args: "BuilderArgs") -> tuple[SetCriterio
             ball_diameter_m=ball_diameter_m,
             ball_class_ids=ball_class_ids,
             resolution=resolution,
+            box_loss_class_weights=box_loss_class_weights,
         )
     criterion.to(device)
     postprocess = PostProcess(

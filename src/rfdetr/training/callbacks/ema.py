@@ -392,11 +392,13 @@ class RFDETREMACallback(Callback):
         )
 
     def _attach_fused_optimizer(self, trainer: Trainer) -> None:
-        """Give the combined optimizer the callback-owned EMA model, including after resume restoration."""
+        """Give the combined optimizer the callback-owned EMA model and resolved schedule."""
         optimizers = getattr(trainer, "optimizers", None)
         optimizer: Any = optimizers[0] if optimizers else None
         if getattr(optimizer, "_fuses_ema", False) is True and self._average_model is not None:
             optimizer.attach_ema_model(self._average_model)
+            if hasattr(optimizer, "set_ema_schedule"):
+                optimizer.set_ema_schedule(self._decay, self._tau)
             self._fused_optimizer = optimizer
 
     def _register_xla_optimizer_hook(self, trainer: Trainer, pl_module: LightningModule) -> None:
