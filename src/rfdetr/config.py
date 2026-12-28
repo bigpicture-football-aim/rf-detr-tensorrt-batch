@@ -7,6 +7,7 @@
 
 import functools
 import importlib
+import math
 import os
 import warnings
 from collections.abc import Callable, Mapping
@@ -1843,11 +1844,11 @@ class TrainConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_lr_scheduler_kwargs(self) -> "TrainConfig":
-        """Reject unknown ``lr_scheduler_kwargs`` keys for the managed ``"step"`` / ``"cosine"`` presets.
+        """Reject unknown or invalid ``lr_scheduler_kwargs`` for managed presets (``step``, ``cosine``, ``wsd``).
 
-        Managed presets consume only ``min_factor`` and ``lr_drop``; any other key would be silently ignored, so surface
-        it as an error (mirroring ``validate_optimizer_kwargs``). Explicit schedulers forward their kwargs verbatim to
-        the constructor and are left unchecked here.
+        Managed presets consume only ``min_factor``, ``lr_drop``, and ``decay_epochs``; any other key would be silently
+        ignored, so surface it as an error (mirroring ``validate_optimizer_kwargs``). Explicit schedulers forward their
+        kwargs verbatim to the constructor and are left unchecked here.
         """
         if _is_managed_scheduler_name(self.lr_scheduler):
             unknown = set(self.lr_scheduler_kwargs) - _MANAGED_SCHEDULER_KWARGS
@@ -1858,6 +1859,18 @@ class TrainConfig(BaseConfig):
                     f"lr_scheduler_kwargs for a managed preset ({self.lr_scheduler!r}) accepts only "
                     f"{{{allowed}}}; unknown key(s): {unknown_keys}."
                 )
+            if "decay_epochs" in self.lr_scheduler_kwargs:
+                decay_epochs = self.lr_scheduler_kwargs["decay_epochs"]
+                if (
+                    isinstance(decay_epochs, bool)
+                    or not isinstance(decay_epochs, (int, float))
+                    or not math.isfinite(float(decay_epochs))
+                    or float(decay_epochs) < 0.0
+                ):
+                    raise ValueError(
+                        "lr_scheduler_kwargs['decay_epochs'] must be a finite non-negative number, "
+                        f"got {decay_epochs!r}."
+                    )
         return self
 
     @model_validator(mode="before")

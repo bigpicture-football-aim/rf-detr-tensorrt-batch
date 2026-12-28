@@ -267,12 +267,11 @@ def _instantiate_explicit_scheduler(
 def _build_managed_scheduler(
     optimizer: torch.optim.Optimizer, train_config: TrainConfig, total_steps: int, epoch_steps: Callable[[], int]
 ) -> torch.optim.lr_scheduler.LambdaLR:
-    """Build the managed ``"step"`` / ``"cosine"`` scheduler as a warmup-aware ``LambdaLR``.
+    """Build the managed ``"step"`` / ``"cosine"`` / ``"wsd"`` scheduler as a warmup-aware ``LambdaLR``.
 
-    Preserves RF-DETR's built-in schedule: a linear warmup ramp followed by
-    either cosine annealing down to ``min_factor`` or a 10x step decay after ``lr_drop`` epochs. The
-    ``min_factor`` and ``lr_drop`` values are read from ``lr_scheduler_kwargs``, falling back to
-    ``_MANAGED_SCHEDULER_DEFAULTS`` when a key is absent.
+    Preserves RF-DETR's built-in schedule: a linear warmup ramp followed by cosine annealing down to ``min_factor``,
+    warmup-stable-decay (constant 1.0 plateau followed by cosine decay over the final ``decay_epochs`` epochs), or a
+    10x step decay after ``lr_drop`` epochs. Missing keys fall back to ``_MANAGED_SCHEDULER_DEFAULTS``.
 
     Args:
         optimizer: The optimizer the scheduler drives.
@@ -288,6 +287,7 @@ def _build_managed_scheduler(
     preset = cast(str, train_config.lr_scheduler).strip().lower()
     min_factor = float(kwargs.get("min_factor", _MANAGED_SCHEDULER_DEFAULTS["min_factor"]))
     lr_drop = int(kwargs.get("lr_drop", _MANAGED_SCHEDULER_DEFAULTS["lr_drop"]))
+    decay_epochs = float(kwargs.get("decay_epochs", _MANAGED_SCHEDULER_DEFAULTS["decay_epochs"]))
     warmup_epochs = train_config.warmup_epochs
 
     def lr_lambda(current_step: int) -> float:
@@ -297,6 +297,15 @@ def _build_managed_scheduler(
             return float(current_step) / float(max(1, warmup_steps))
         if preset == "cosine":
             progress = float(current_step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+            return min_factor + (1 - min_factor) * 0.5 * (1 + math.cos(math.pi * progress))
+        if preset == "wsd":
+            decay_steps = max(0, int(round(steps_per_epoch * decay_epochs)))
+            decay_start = max(warmup_steps, total_steps - decay_steps)
+            if current_step < decay_start:
+                return 1.0
+            if total_steps <= decay_start:
+                return min_factor
+            progress = min(1.0, float(current_step - decay_start) / float(max(1, total_steps - decay_start)))
             return min_factor + (1 - min_factor) * 0.5 * (1 + math.cos(math.pi * progress))
         # Step decay: drop by 10x after lr_drop epochs.
         if current_step < lr_drop * steps_per_epoch:

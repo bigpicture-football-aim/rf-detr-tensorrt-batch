@@ -200,6 +200,20 @@ class TestDataModuleCanvasLoaders:
         batches = list(getattr(data_module, name)().batch_sampler)
         assert sorted(i for b in batches for i in b) == list(range(15))
 
+    @pytest.mark.parametrize("name", ["val_dataloader", "test_dataloader", "predict_dataloader"])
+    def test_canvas_eval_loaders_use_eval_num_workers(self, tmp_path, name):
+        """Canvas evaluation loaders use _eval_num_workers rather than the full training worker count."""
+        data_module = self._module(tmp_path, batch_size=4)
+        data_module._dataset_test = _GroupedDataset(self.SIZES)
+        data_module._dataloader_settings_resolved = True
+        data_module._num_workers = 12
+        data_module._eval_num_workers = 3
+        data_module._prefetch_factor = 2
+        data_module._persistent_workers = True
+
+        assert data_module.train_dataloader().num_workers == 12
+        assert getattr(data_module, name)().num_workers == 3
+
     def test_without_canvas_shapes_the_loader_is_untouched(self, tmp_path):
         data_module = RFDETRDataModule(_medium(), _train_config(tmp_path))
         data_module._dataset_train = _GroupedDataset(self.SIZES * 3)

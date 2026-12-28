@@ -299,3 +299,23 @@ class TestAutoWorkers:
         datamodule = module_data.RFDETRDataModule(model_config, _train_config(num_workers=3, batch_size=2))
         datamodule._apply_dataloader_recommendation()
         assert datamodule._num_workers == 3 and datamodule._eval_num_workers == 3
+
+    def test_large_eval_batch_size_caps_eval_workers_within_memory_budget(self, monkeypatch) -> None:
+        """A much larger eval_batch_size shrinks eval_num_workers so persistent train + eval queues fit in budget."""
+        from rfdetr.training.throughput import recommend_dataloader_settings
+
+        recommendation = recommend_dataloader_settings(
+            cpu_count=20,
+            batch_size=32,
+            eval_batch_size=96,
+            height=1280,
+            width=736,
+            shm_bytes=64 * GIB,
+            host_bytes=80 * GIB,
+        )
+        eval_batch_bytes = 96 * 3 * 1280 * 736 * 4
+        combined = recommendation.in_flight_bytes + (
+            recommendation.eval_num_workers * recommendation.prefetch_factor * eval_batch_bytes
+        )
+        assert recommendation.eval_num_workers < 8
+        assert combined <= int(64 * GIB * 0.4)

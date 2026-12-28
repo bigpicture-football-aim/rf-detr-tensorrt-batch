@@ -301,14 +301,14 @@ def _desugar_optimizer_callable(
     return f"{module}.{qualname}", extracted_kwargs, None
 
 
-_MANAGED_SCHEDULER_PRESETS = {"step", "cosine"}
+_MANAGED_SCHEDULER_PRESETS = {"step", "cosine", "wsd"}
 
 
-#: Default values used when managed step/cosine scheduler kwargs are omitted.
-_MANAGED_SCHEDULER_DEFAULTS: dict[str, int | float] = {"lr_drop": 100, "min_factor": 0.0}
+#: Default values used when managed step/cosine/wsd scheduler kwargs are omitted.
+_MANAGED_SCHEDULER_DEFAULTS: dict[str, int | float] = {"lr_drop": 100, "min_factor": 0.0, "decay_epochs": 4.0}
 
 
-#: Keyword arguments consumed by the managed step/cosine scheduler presets.
+#: Keyword arguments consumed by the managed step/cosine/wsd scheduler presets.
 _MANAGED_SCHEDULER_KWARGS = frozenset(_MANAGED_SCHEDULER_DEFAULTS)
 
 

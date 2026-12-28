@@ -774,9 +774,9 @@ class TestDeprecatedFp16Eval:
 class TestTrainConfigLRScheduler:
     """Configurable LR-scheduler surface: preset validation, explicit paths/callables, and deprecation folding."""
 
-    @pytest.mark.parametrize("preset", ["step", "cosine"])
+    @pytest.mark.parametrize("preset", ["step", "cosine", "wsd"])
     def test_lr_scheduler_accepts_managed_preset(self, tmp_path, preset):
-        """Both managed presets are accepted as bare names."""
+        """All managed presets are accepted as bare names."""
         assert _make_train_config(tmp_path, lr_scheduler=preset).lr_scheduler == preset
 
     def test_lr_scheduler_rejects_empty_name(self, tmp_path):
@@ -853,9 +853,20 @@ class TestTrainConfigLRScheduler:
             _make_train_config(tmp_path, lr_scheduler="cosine", lr_scheduler_kwargs={"minfactor": 0.1})
 
     def test_managed_preset_accepts_consumed_kwargs(self, tmp_path):
-        """Managed presets accept the kwargs they consume (min_factor, lr_drop)."""
-        tc = _make_train_config(tmp_path, lr_scheduler="cosine", lr_scheduler_kwargs={"min_factor": 0.1, "lr_drop": 50})
-        assert tc.lr_scheduler_kwargs == {"min_factor": pytest.approx(0.1), "lr_drop": 50}
+        """Managed presets accept the kwargs they consume (min_factor, lr_drop, decay_epochs)."""
+        tc = _make_train_config(
+            tmp_path, lr_scheduler="wsd", lr_scheduler_kwargs={"min_factor": 0.1, "lr_drop": 50, "decay_epochs": 4.0}
+        )
+        assert tc.lr_scheduler_kwargs == {
+            "min_factor": pytest.approx(0.1),
+            "lr_drop": 50,
+            "decay_epochs": pytest.approx(4.0),
+        }
+
+    def test_managed_preset_rejects_negative_decay_epochs(self, tmp_path):
+        """A negative decay_epochs kwarg on a managed preset raises a validation error."""
+        with pytest.raises((ValueError, ValidationError), match="decay_epochs"):
+            _make_train_config(tmp_path, lr_scheduler="wsd", lr_scheduler_kwargs={"decay_epochs": -1.0})
 
     def test_explicit_scheduler_round_trips_through_model_dump(self, tmp_path):
         """An explicit dotted scheduler and its kwargs survive a model_dump() -> reload round-trip unchanged."""

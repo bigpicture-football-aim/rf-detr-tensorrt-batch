@@ -390,6 +390,30 @@ class TestConfigureOptimizers:
         assert lr_lambda(1000) == pytest.approx(0.0)
 
     @patch("rfdetr.training._module_optim.get_param_dict")
+    def test_lr_lambda_wsd_warmup_stable_decay(self, mock_get_param_dict: MagicMock, tmp_path):
+        """The WSD preset ramps up during warmup, holds 1.0 across the plateau, and cosine-decays to min_factor."""
+        module, param_dicts = self._setup_module(
+            tmp_path,
+            warmup_epochs=1.0,
+            epochs=10,
+            lr_scheduler="wsd",
+            lr_scheduler_kwargs={"min_factor": 0.1, "decay_epochs": 2.0},
+        )
+        module._trainer.estimated_stepping_batches = 1000
+        mock_get_param_dict.return_value = param_dicts
+
+        scheduler = module.configure_optimizers()["lr_scheduler"]["scheduler"]
+        lr_lambda = scheduler.lr_lambdas[0]
+
+        # steps_per_epoch=100, warmup=[0..100), stable=[100..800), cosine decay=[800..1000]
+        assert lr_lambda(50) == pytest.approx(0.5)
+        assert lr_lambda(100) == pytest.approx(1.0)
+        assert lr_lambda(799) == pytest.approx(1.0)
+        assert lr_lambda(800) == pytest.approx(1.0)
+        assert lr_lambda(900) == pytest.approx(0.55)
+        assert lr_lambda(1000) == pytest.approx(0.1)
+
+    @patch("rfdetr.training._module_optim.get_param_dict")
     def test_explicit_dotted_scheduler_builds_from_kwargs(self, mock_get_param_dict: MagicMock, tmp_path):
         """An explicit dotted-path lr_scheduler is built from lr_scheduler_kwargs verbatim."""
         module, param_dicts = self._setup_module(

@@ -689,6 +689,7 @@ class RFDETRDataModule(LightningDataModule):
         recommendation = recommend_dataloader_settings(
             cpu_count=effective_cpu_count(),
             batch_size=batch_size,
+            eval_batch_size=self._resolve_eval_batch_size(),
             height=height,
             width=width,
             channels=self.model_config.num_channels,
@@ -1080,6 +1081,7 @@ class RFDETRDataModule(LightningDataModule):
         pad_partial: bool = False,
         batch_multiple: int = 1,
         min_batches: int = 0,
+        num_workers: int | None = None,
     ) -> DataLoader[Any]:
         """Build a loader whose batches each hold a single canvas (see :class:`CanvasBatchSampler`).
 
@@ -1097,14 +1099,15 @@ class RFDETRDataModule(LightningDataModule):
             batch_multiple=batch_multiple,
             min_batches=min_batches,
         )
+        workers = self._num_workers if num_workers is None else num_workers
         return DataLoader(
             dataset,
             batch_sampler=batch_sampler,
             collate_fn=self._collate_fn,
-            num_workers=self._num_workers,
+            num_workers=workers,
             pin_memory=self._pin_memory,
-            persistent_workers=self._persistent_workers,
-            prefetch_factor=self._prefetch_factor,
+            persistent_workers=self._persistent_workers and workers > 0,
+            prefetch_factor=self._prefetch_factor if workers > 0 else None,
             worker_init_fn=_worker_init_fn,
         )
 
@@ -1160,7 +1163,9 @@ class RFDETRDataModule(LightningDataModule):
         dataset = self._require_dataset(self._dataset_val, "validate")
         self._apply_dataloader_recommendation()
         if self.train_config.canvas_shapes is not None:
-            return self._canvas_dataloader(dataset, self._resolve_eval_batch_size(), shuffle=False)
+            return self._canvas_dataloader(
+                dataset, self._resolve_eval_batch_size(), shuffle=False, num_workers=self._eval_num_workers
+            )
         if isinstance(dataset, WebDatasetDetection):
             return self._webdataset_loader(dataset, batch_size=self._resolve_eval_batch_size(), fixed_epoch=False)
         return DataLoader(
@@ -1186,7 +1191,9 @@ class RFDETRDataModule(LightningDataModule):
         """
         dataset = self._require_dataset(self._dataset_test, "test")
         if self.train_config.canvas_shapes is not None:
-            return self._canvas_dataloader(dataset, self._resolve_eval_batch_size(), shuffle=False)
+            return self._canvas_dataloader(
+                dataset, self._resolve_eval_batch_size(), shuffle=False, num_workers=self._eval_num_workers
+            )
         if isinstance(dataset, WebDatasetDetection):
             return self._webdataset_loader(dataset, batch_size=self._resolve_eval_batch_size(), fixed_epoch=False)
         return DataLoader(
@@ -1212,7 +1219,9 @@ class RFDETRDataModule(LightningDataModule):
         """
         dataset = self._require_dataset(self._dataset_val, "predict")
         if self.train_config.canvas_shapes is not None:
-            return self._canvas_dataloader(dataset, self._resolve_eval_batch_size(), shuffle=False)
+            return self._canvas_dataloader(
+                dataset, self._resolve_eval_batch_size(), shuffle=False, num_workers=self._eval_num_workers
+            )
         if isinstance(dataset, WebDatasetDetection):
             return self._webdataset_loader(dataset, batch_size=self._resolve_eval_batch_size(), fixed_epoch=False)
         return DataLoader(
