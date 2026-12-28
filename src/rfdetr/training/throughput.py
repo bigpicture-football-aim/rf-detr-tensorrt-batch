@@ -339,6 +339,7 @@ def recommend_dataloader_settings(
     *,
     cpu_count: int,
     batch_size: int,
+    eval_batch_size: int | None = None,
     height: int,
     width: int,
     channels: int = 3,
@@ -355,11 +356,14 @@ def recommend_dataloader_settings(
     and the Hungarian matcher (which runs on the CPU); cap the workers at :data:`_MAX_WORKERS` (more workers rarely
     help and each one costs resident memory); start from a prefetch of :data:`_MAX_PREFETCH` batches and lower it, then
     the worker count, until the queued batches fit in :data:`_SHM_BUDGET_FRACTION` of the smaller of ``/dev/shm`` and
-    available host memory.
+    available host memory. When ``eval_batch_size`` is supplied, ``eval_num_workers`` is also capped so persistent
+    training and evaluation queues together fit inside the same memory budget.
 
     Args:
         cpu_count: CPUs available to the process.
-        batch_size: Per-device batch size.
+        batch_size: Per-device training batch size.
+        eval_batch_size: Optional per-device evaluation batch size. When larger than ``batch_size``,
+            ``eval_num_workers`` is bounded so persistent train + eval queues fit inside the memory budget.
         height: Image height in pixels of a collated batch (the largest the dataset yields).
         width: Image width in pixels.
         channels: Image channels.
@@ -380,6 +384,7 @@ def recommend_dataloader_settings(
     prefetch = _MAX_PREFETCH
     batch_bytes = batch_size * channels * height * width * 4
     limits = [value for value in (shm_bytes, host_bytes) if value is not None]
+    budget: int | None = None
     if limits:
         budget = int(min(limits) * _SHM_BUDGET_FRACTION)
         while prefetch > 1 and workers * prefetch * batch_bytes > budget:
@@ -395,10 +400,23 @@ def recommend_dataloader_settings(
             notes.append(f"reduced to workers={workers}, prefetch={prefetch} to fit the shared-memory budget")
     else:
         notes.append("shared memory and host memory sizes unknown; using the CPU-based default")
+    eval_workers = max(1, min(workers, 8))
+    if eval_batch_size is not None and eval_batch_size > 0 and budget is not None:
+        eval_batch_bytes = eval_batch_size * channels * height * width * 4
+        while eval_workers > 1 and (
+            workers * prefetch * batch_bytes + eval_workers * prefetch * eval_batch_bytes > budget
+        ):
+            eval_workers -= 1
+        while workers > 1 and (workers * prefetch * batch_bytes + eval_workers * prefetch * eval_batch_bytes > budget):
+            workers -= 1
+        if eval_workers < max(1, min(workers, 8)):
+            notes.append(
+                f"reduced eval_workers={eval_workers} for eval_batch_size={eval_batch_size} to fit the memory budget"
+            )
     return DataLoaderRecommendation(
         num_workers=workers,
         prefetch_factor=prefetch,
-        eval_num_workers=max(1, min(workers, 8)),
+        eval_num_workers=eval_workers,
         batch_bytes=batch_bytes,
         in_flight_bytes=workers * prefetch * batch_bytes,
         notes=tuple(notes),
